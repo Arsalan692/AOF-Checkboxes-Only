@@ -1,10 +1,12 @@
-# HBL Account Opening Form — field extraction
+# HBL Account Opening Form — checkbox extraction
 
-Extracts every field and its value from scanned, handwritten HBL Consumer Products /
-Customer Information Forms.
+Reads every **tick box** on a scanned, handwritten HBL Consumer Products / Customer
+Information Form and reports which option was chosen for each question. Nothing else is
+extracted: no names, no dates, no CNIC, no free text.
 
 **All processing is local.** The forms contain customer PII, so nothing is sent to a
-cloud API. Handwriting is read by a local vision model served by Ollama.
+cloud API — and in fact nothing is sent to a model at all. A tick box is read by
+measuring pen ink inside a known rectangle, which is arithmetic over pixels.
 
 ---
 
@@ -13,16 +15,29 @@ cloud API. Handwriting is read by a local vision model served by Ollama.
 `Forms/Account_Opening_Form_blank template.pdf` is a **true vector PDF with a live text
 layer** — not a scan. It therefore tells us, exactly and for free:
 
-* where every fillable area is (each one is a white-filled rectangle, `fill == (1,1,1)`;
-  printed rules, shading and the Urdu — which is drawn as vector outlines, not text —
-  use other colours, so one colour test separates input from printing)
-* what each one is called (the printed label beside it)
-* which tick boxes belong to which question, and whether it is pick-one or pick-many
-* the expected shape of structured values (date cells literally contain `D D M M Y Y Y Y`)
+* where every tick box is (each fillable area is a white-filled rectangle,
+  `fill == (1,1,1)`; printed rules, shading and the Urdu — which is drawn as vector
+  outlines, not text — use other colours, so one colour test separates input from
+  printing)
+* what each option is called (the text printed to its right)
+* which boxes belong to which question (the text printed to the left of the first one,
+  or above it when the row starts at the page margin)
+* whether the question is pick-one or pick-many, from the form's own
+  "(Select all that apply)" wording
 
-So instead of OCR-ing a page and trying to work out which value belongs to which label —
-the thing that goes wrong with whole-page OCR — each scan is **aligned onto the template**
-and every field is read from a known rectangle.
+So a scan is **aligned onto the template**, and each box is then read from a rectangle
+that is known before the scan is ever opened. There is no layout to work out, no OCR
+to misattribute a value, and no model to invent one.
+
+That yields **187 tick boxes across 56 questions**, on pages 1, 2, 3, 5 and 9. (Pages 4,
+6, 7 and 8 of the form carry no tick boxes at all.)
+
+Coverage was checked twice, and the two checks agree. Every page of a filled form was
+read by eye against the schema, question by question; and every white rect on the
+template that is small and roughly square was listed and matched against what was
+harvested. The 414 leftovers are all character-grid cells — the date, CNIC, IBAN and
+name grids, which arrive in evenly-pitched runs — so no tick box on this form is
+missing.
 
 ---
 
@@ -30,23 +45,19 @@ and every field is read from a known rectangle.
 
 | step | script | output |
 |---|---|---|
-| 1. derive the field schema from the blank template | `src/build_schema.py` | `build/template_schema.json` (431 fields, 0 unlabelled) |
+| 1. derive the tick box schema from the blank template | `src/build_schema.py` | `build/checkbox_schema.json` (187 boxes, 0 unlabelled) |
 | 2. align each scan page to the template, isolate pen ink | `src/register.py` | `build/registered/<doc>/{reg,ink}_p*.png`, `alignment.json` |
-| 3. read tick boxes by measuring ink | `src/read_checkboxes.py` | in-memory (used by step 6) |
-| 4. cut one image per field | `src/crop_fields.py` | `build/crops/<doc>/`, `index.json` |
-| 5. transcribe handwriting locally — digits by OCR model, words by VLM | `src/read_text.py` | `build/reads/<doc>.json` |
-| 6. validate, cross-check and assemble | `src/extract.py` | `build/output/<doc>.{json,csv}` |
+| 3. measure every box, resolve every question, write the answers | `src/read_checkboxes.py` | `build/output/<doc>.{json,csv}` |
 
-Supporting tools: `src/validate.py` (types, format checks, repairs), `src/qa_schema.py`
-(draws the schema over the template), `src/diagnose_alignment.py` (per-page scanner
-distortion report), `src/evaluate.py` (scores output against `tests/ground_truth_*.json`).
+Step 1 is run once, after which the schema is reused for every form.
 
 ### Web layer
 
-`backend/jobs.py` runs the pipeline on a worker thread — extraction takes minutes, so an
-HTTP request cannot wait for it. Each upload becomes a job whose id is also its document
-name, so all of its artefacts stay isolated from every other job's. Progress is real, not
-a timer: each stage reports through a callback, weighted by where the time actually goes.
+`backend/jobs.py` runs the pipeline on a worker thread — alignment takes seconds per
+page, so an HTTP request should not wait for it. Each upload becomes a job whose id is
+also its document name, so all of its artefacts stay isolated from every other job's.
+Progress is real, not a timer: each stage reports through a callback, weighted by where
+the time actually goes (alignment is ~88% of it).
 
 `backend/app.py` exposes it, and serves `frontend/dist` at `/` when that exists.
 
@@ -55,28 +66,21 @@ a timer: each stage reports through a callback, weighted by where the time actua
 | POST | `/api/extract` | upload a form (`file`, `pages`), returns a job id |
 | GET | `/api/jobs/{id}` | progress while running, the result when done |
 | GET | `/api/jobs/{id}/pages/{n}/preview.png` | the aligned page |
-| GET | `/api/jobs/{id}/fields/{fid}/crop.png` | the exact patch a value was read from |
-| PATCH | `/api/jobs/{id}/fields/{fid}` | correct one value by hand — `{"value": …}` |
-| DELETE | `/api/jobs/{id}/fields/{fid}/edit` | undo that correction |
-| GET | `/api/jobs/{id}/download.{json,csv}` | the assembled output |
+| GET | `/api/jobs/{id}/boxes/{fid}/crop.png` | the tick box a reading came from |
+| GET | `/api/jobs/{id}/download.{json,csv}` | the assembled answers |
 | DELETE | `/api/jobs/{id}` | delete the upload and its artefacts |
-| GET | `/api/health` | schema + model readiness |
+| GET | `/api/health` | schema readiness |
 
-`pages` is a **selection, not a count**: `2` reads page 2 on its own, `1,3` reads those two,
-`2-4` a range, and `all` (or omitting it) the whole document. It is the main lever on
-runtime — a one-page run costs roughly a ninth of a full form. A selection is not the same
-as a prefix, which matters for page identification: each page is matched using its real
-position in the scan, so asking for page 2 alone tries it against template page 2 rather
-than page 1. `src/register.py form.pdf 2` does the same from the command line.
+`pages` is a **selection, not a count**: `2` reads page 2 on its own, `1,3` reads those
+two, `2-4` a range, and `all` (or omitting it) the whole document. A selection is not the
+same as a prefix, which matters for page identification: each page is matched using its
+real position in the scan, so asking for page 2 alone tries it against template page 2
+rather than page 1. `src/register.py form.pdf 2` does the same from the command line.
 
-**A correction is recorded, not written over the extraction.** `PATCH` stores the new value
-in `build/output/<job>.edits.json` alongside the value it replaced, then re-assembles the
-downloads. The pipeline output therefore stays exactly what the models produced, every
-correction can be undone, and `edited_from` keeps the original visible in the record.
-
-Crucially a hand-typed value is **re-validated, not trusted**: it goes through the same
-format rules as a read one, so typing `0399-1234567` into a mobile field comes back flagged
-with *"0399 is not a Pakistani mobile prefix"*. A reviewer can make a typo too.
+The crop endpoint cuts the box out of the aligned page live rather than saving one image
+per box. The rectangle is known exactly, so there is nothing to store — and the crop
+carries a wide right-hand margin on purpose: a bare 11pt square tells a reviewer nothing,
+what settles the question is the box together with the option printed beside it.
 
 ## Run the web app
 
@@ -84,7 +88,7 @@ One-time setup:
 
 ```bash
 pip install -r requirements.txt
-python src/build_schema.py            # derives the 431-field schema from the blank template
+python src/build_schema.py            # derives the 187-box schema from the blank template
 cd frontend && npm install && npm run build && cd ..
 ```
 
@@ -96,7 +100,7 @@ python -m uvicorn app:app --port 8000
 ```
 
 Open <http://localhost:8000>. FastAPI serves the built UI itself, so this one command is
-the whole app.
+the whole app. No Ollama, no model downloads, no GPU.
 
 Working on the frontend? Run `npm run dev` in `frontend/` as well and use
 <http://localhost:5173> instead — Vite proxies `/api` to port 8000 and hot-reloads.
@@ -104,172 +108,209 @@ Working on the frontend? Run `npm run dev` in `frontend/` as well and use
 > Run uvicorn from `backend/`, or pass `--app-dir backend` from the project root.
 > `app:app` has to be importable, and it imports `jobs` from the same folder.
 
-Ollama must be running with **both** `qwen2.5vl:7b` and `glm-ocr` pulled — the first reads
-words, the second reads digits (see *Two readers* below). Override with `HBL_VLM`,
-`HBL_VLM_NUM` and `OLLAMA_HOST`.
-
-`GET /api/health` reports each reader separately, because the two failures are not
-equivalent and should not look alike:
-
-| state | `ok` | `degraded` | what the UI shows |
-|---|---|---|---|
-| both readers pulled | `true` | `false` | — |
-| digit reader missing | **`true`** | **`true`** | amber banner; upload still allowed |
-| Ollama unreachable | `false` | `false` | red banner; upload blocked |
-
-Without the word reader nothing can be read at all, so that blocks the upload. Without the
-digit reader the run still finishes — the VLM covers the numeric fields — so it is a warning
-rather than a wall. It is a warning worth making loud, though: the VLM's digit mistakes are
-*well-formed*, so a wrong CNIC is still a valid CNIC and every format check passes it. Being
-quietly less accurate is the failure mode that most deserves saying out loud.
-
 ## Run the pipeline from the command line
 
 ```bash
-python src/register.py Forms/Cif-form.pdf
-python src/crop_fields.py Cif-form
-python src/read_text.py  Cif-form           # slow: see performance below
-python src/extract.py    Cif-form
-python src/evaluate.py   Cif-form --page 1  # optional accuracy check
+python src/register.py Forms/Cif-form.pdf        # trailing digits select pages: `... 1 2`
+python src/read_checkboxes.py Cif-form           # --pages 1 2 to read a subset
 ```
 
-`read_text.py` caches per field, so an interrupted run resumes. Useful flags:
-`--pages 1 2`, `--batch N`, `--limit N` (first N batches only), `--force`, `--no-retry`.
+`read_checkboxes.py` prints the answers, the questions worth reviewing, and writes
+`build/output/Cif-form.{json,csv}`.
 
 ---
 
 ## Things that turned out to matter
 
-**Handwriting leaves its box.** Measured on a real form: overflow reaches 26pt to the
-right and 34pt vertically against a 12pt-tall box, and 23.5% of all ink sits wholly
-outside every box. A fixed pad clips 102 of 139 filled fields, and cannot be enlarged
-because form rows are only ~16pt apart. Crops are therefore sized from the ink itself —
-a nearest-box ownership partition, a proximity gate, then connected-component
-completion — and other fields' strokes inside the grown rectangle are painted out so
-each crop shows exactly one answer.
-
-**A section heading is text on the form's own heading strip.** Styling does not identify
-one: requiring teal *and* bold left 24 fields unsectioned, because "Residential Address",
-"Work Address" and "Permanent Address" are bold but grey while "Financial Supporter Details
-for Housewives" is teal but not bold. Relaxing to a size threshold instead loses "For Bank
-Use Only" at 10pt and promotes the two document-title lines into sections. What actually
-separates a heading from the title is the pale strip printed behind it — and the title has
-none. The strip test needs one guard: input grids sit on the same strips and print
-placeholder glyphs inside their cells, so the IBAN's `P K` and `H A B B 0` become sections
-and displace the real ones unless headings are also required to start at the page margin
-(x0 27–41; the glyphs are indented to 72–320). Page 4 still needs the teal-and-bold test as
-well — its headings carry no strip, and `UNDERTAKING` is centred. Both tests together,
-unsectioned 24 → 8.
-
-Sectioning is not cosmetic. Page 2 repeats a whole address block for the work address, so
-until the two blocks were named, six pairs of fields — `City`, `Country`, `Street No./Name`,
-`Area/District`, `Post/Zip Code`, `Nearest Landmark` — were indistinguishable.
-
-**The national formats are the strongest validation available.** These are Pakistani
-formats as issued, not patterns copied off the sample form, and they reject values that are
-well-formed in general but impossible here:
-
-| field | rule |
-|---|---|
-| CNIC / SNIC / NICOP | 13 digits as `XXXXX-XXXXXXX-X`; first digit is the issuing region, **1–8**, never 0 |
-| Mobile | 11 digits starting `03`; live ranges are `0300`–`0349` plus SCO `0355` |
-| Landline | area code + subscriber. **Karachi 021 and Lahore 042 issue 8-digit subscribers (11 total); every other city 7 (10 total)** |
-| IBAN | `PK` + 2 check digits + 4-**letter** bank code + 16 alphanumerics = 24, and the bank code **must be HBL's `HABB`** — the form's only IBAN field is the HBL account being opened, so anyone else's code there is a misread |
-| Passport | 2 capital letters then 7 digits |
-| Post code | exactly 5 digits |
-| NTN | 7 digits, 8 with a check digit, or the holder's 13-digit CNIC |
-
-The landline rule is the one that pays. A misread came back as `09136109237` — eleven digits
-on `091`, which is Peshawar and issues seven-digit subscriber numbers. The old rule accepted
-any 9–15 digits and waved it through; the real rule proves it wrong and flags it. That is the
-first of these single-character misreads anything has ever caught, after both a second model
-and heavier prompting failed to.
-
-Length is not the only signal the template gives. A CNIC grid is **15** cells for 13 digits
-and two dashes, a mobile **12** for 11 digits and one, an IBAN **24** for 24 characters — so
-the cell count confirms the format including its separators, and is quoted to the reader as
-something it can count against its own answer.
-
-Two rules span fields rather than validating one. The last digit of a CNIC is the holder's
-gender — odd male, even female — so it must agree with the Gender tick, which is a real check
-on a value no format rule can question, because a wrong digit still yields a well-formed
-CNIC. Phone numbers are also normalised back to the dashed form Pakistan writes them in
-(`0320-5120612`, `021-36102837`) rather than flattened to bare digits.
-
-**A label that asks for a description is not a number.** The money and duration words sit
-inside descriptive labels: "Other Source of Income (Please specify)", "Line of
-Business/Industry/Source of Income", "…the nature and expected months of high turnover".
-Since the type now decides *which model reads the field*, mis-typing one is no longer just a
-failed format check — it routes free text to the OCR reader. `DESCRIPTIVE_RE` is tested
-before `LABEL_TYPES` for that reason; without it six page-2 fields went to the wrong reader.
-
-**Erasing a neighbour's stroke must cover its soft edge too.** Crops are grown to chase
-overflowing handwriting, so they overlap the next row, and the strokes this field does not
-own are filled with the local paper level. Filling only the ink mask was not enough: the
-mask is a threshold, so every erased stroke kept an anti-aliased rim a pixel or two wide
-that fell below it. The dark core became paper *brighter* than the surrounding CamScanner
-band while the rim survived — leaving a glowing hollow outline of the letter that was
-supposed to be gone. `GHOST_K` widens the fill to swallow that rim.
-
-It cannot widen blindly: an overflowing neighbour physically crosses the answer, so a plain
-dilation erases part of the value being read. Owned ink is protected with a halo of its own,
-which leaves a short stub of ghost at each crossing — the price of not damaging the answer.
-Measured per crop: 9–11k pixels of ghost removed, against 0.06–0.25% of the answer's own
-ink touched. Ink statistics are unaffected, because they are measured from the ink layer
-rather than the painted patch.
-
 **Tick boxes are decided per question, not per box.** Ticks are drawn far larger than the
 11pt box and spill across neighbours, so an absolute threshold marks several options per
 question. Each question is resolved competitively instead: most ink wins, provided it
-holds ≥55% of the group's total. If any option was struck through its interior, interiors
-decide and the halo measurements are discarded — otherwise the halos of *losing* options
-pick up bleed from nearby handwriting and out-vote a clear winner.
+holds ≥55% of the group's total ink. If any option was struck through its interior,
+interiors decide and the halo measurements are discarded — otherwise the halos of
+*losing* options pick up bleed from nearby handwriting and out-vote a clear winner.
 
-**A wrapped line is one answer, not two.** The Next of Kin address is two white boxes,
-one per line, and the label probe finds the printed word "Address" for both — so the form
-reported two fields of the same name. A second line is told apart from a stacked table row
-by its **left edge**: a wrapped line starts at the page margin, left of its parent, because
-no printed label precedes it, whereas two rows of one table column share an x0 exactly.
-That distinction keeps page 2's `Amount (PKR)` and `No. of Transactions` pairs and page 9's
-two `Employee No.` boxes as the separate answers they really are — getting it wrong in that
-direction would silently move one field's value into another, and both would still look
-valid. Records stay one-per-box so each line keeps its own reviewable crop; the reader shows
-the lines joined (see *A wrapped answer* below) and the `answers` view rejoins the values.
+Two measurements are taken per box because ticks arrive two ways: some pass straight
+through the interior, others hook in from outside and barely clip it. The interior is the
+trustworthy signal, the halo the sensitive one.
 
-**Blank detection is deliberately conservative.** Because writing overflows, a box can
-contain real ink belonging to its neighbour (on page 3 the ID Number digits spill into the
-CIF Number cells), so "has ink" and "is filled" are different questions. Against ground
-truth no pixel statistic separates them — stroke thickness overlaps (filled min 2.87 vs
-empty max 3.82), as does eroded area (41 vs 251). Only zero-ink fields skip the model; the
-rest are read and may come back `EMPTY`.
+**But a halo mark must be aimed at the box, not merely near it.** Handwriting on these
+forms throws long strokes across the page, and a box that sits under one collects halo ink
+without ever being filled: on the first sample form five *empty* boxes — Tracker Installed,
+Ready Delivery, two Customer's Declaration lines and the branch verification Yes — scored
+0.031–0.049 in the halo and every one was reported as ticked.
 
-**But a trace of ink is not evidence of an answer.** "Ink here, nothing transcribed" is
-worth reviewing only above a floor (`INK_FLOOR_PX`): page 1's three genuinely-empty
-*Other (specify)* boxes hold 186, 328 and 373px of a neighbour's overflow, while the
-smallest real answer on the page — the single digit in *Number of Dependents* — holds 827.
-This suppresses the flag only; the field is still cropped and still read.
+What separates a mark from a passer-by is where the ink is, and a real mark shows its aim
+in one of two ways. Every tick verified against the paper across the three sample forms:
 
-Date grids stay unreliable here and are left flagged: the printed `D D M M Y Y Y Y`
-placeholders leave a residue the ink layer cannot fully subtract, and subtracting the
-template's own ink (`baseline_px`) does not separate them — empty *HBL Customer Since*
-carries 1342px above its baseline, filled *CIF Opening Date* carries 1358.
+| option | interior | nearest ink to box centre | |
+|---|---|---|---|
+| Email (Cif-form p2) | 0.0271 | 4.6pt | clips the corner |
+| Manufacturing (Cif-form p2) | 0.0243 | 5.0pt | clips the corner |
+| Positive (Form 3 p9) | 0.0183 | 5.2pt | clips the corner |
+| a. Key Fact Sheet (Form 3 p5) | **0.0000** | **2.9pt** | crosses near the middle |
+| b. Details of Fees (Form 3 p5) | **0.0000** | **3.0pt** | crosses near the middle |
 
-**A traced rule is not part of the value.** A reader that follows the printed line into its
-answer returns `-Karachi`. Removing a *leading* dash or underscore is exempt from the
-invalid→valid repair rule below, because it removes the box rather than correcting the
-writer. Leading side only: `Shabn.` and `H. No.` end in a full stop the writer made.
+Against those, 12 verified-empty boxes have an interior of *exactly* zero **and** their
+nearest ink 4.7pt or further away. So a halo mark counts when the pen either got inside
+the box or came within 4pt of its centre — the box is 11pt wide, so that is ink touching
+it rather than passing by. Neither test works alone: requiring interior ink lost the two
+Form 3 declaration ticks, where a big check mark crosses the box corner and the 1.3pt
+inset trims away the only pixels it left; requiring closeness lost the three corner clips.
+Before this, false ticks were the pipeline's main source of confidently wrong answers.
 
-**Address lines are not names.** The form labels them `House/Appt. No./Appt. Name`,
-`Street No./Name` and `Office No./Office Name`, so a rule matching *name* claims them and
-then rejects `H. No. 43/2` for containing digits and a slash. Address vocabulary is matched
-first — but after `email`, since `Email Address` contains "address".
+**A mark drawn beside the box is claimed by competition, not by measurement.** Some people
+tick next to a box rather than in it — the check mark sits low and left, and only its
+rising arm reaches the box, or it misses entirely. Nothing measured *at the box* can tell
+that from a stray stroke, because the two populations overlap on every per-box number
+there is. Verified against the paper across four forms:
+
+| | nearest ink | halo | ink px within 10pt |
+|---|---|---|---|
+| **real** "House" (Form 4 p1) | 9.5pt | 0.023 | **36** |
+| **real** "Credit Card" (Form 4 p3) | 6.1pt | 0.126 | 688 |
+| false "Co-Borrower No" (Cif-form p3) | 7.9pt | 0.027 | 132 |
+| false "Relationship Other" (Cif-form p3) | 5.0pt | 0.095 | 615 |
+
+The real House mark carries *less* ink than either false one, so distance, ink fraction and
+ink mass all fail. What separates them is the question rather than the box: a mark aimed at
+an option leaves its siblings untouched, while a stray stroke wandering through a row
+lights up two or more of them. So the rescue is competitive — it fires only when exactly
+one option in a question has any ink near it at all and every other option is completely
+clean, the mark is within 10pt of the box centre, and it is a mark rather than a speck
+(halo ≥ 0.010; the stray digit that sits 9.8pt from Form 4's "Regular" box measures 0.001).
+
+It never overrules a reading — it applies only where the answer would otherwise be
+"nothing ticked" — and what it produces is always low confidence and flagged *"the mark is
+beside the box, not on it — confirm the option"*. Across the four sample forms it claims
+exactly two boxes, both verified correct, and changes nothing else. It cannot help a lone
+tick box, which has no siblings and therefore no competition to win; those stay unticked.
+
+**When no option dominates, every mark is reported — not none of them.** The dominance
+rule exists to suppress spill-over from an oversized tick, and it does that when there is
+a winner to spill from. When there is not, the question was genuinely marked more than
+once, and reporting nothing is the one answer that is certainly wrong, because the ink is
+on the page. The sample forms are full of this: `cif-2` has all three of Account,
+Customer Information and Customer Information Update ticked on a "(Select one)" question,
+both Regular and Consumer Only on Purpose of CIF, and all three of Postal, Email and SMS
+on Mode of Communication. Each is now reported in full and flagged *"more than one option
+ticked in a pick-one question"*, which is what a reviewer needs to see; previously they
+came back silently empty.
+
+**"Nothing ticked" is a reading, not an absence.** Every question is reported, answered or
+not, because a question nobody filled in looks exactly like an answer that was missed
+until someone is shown both. 13 of the 56 questions on the sample form are unticked, and
+they are listed alongside the rest rather than filtered out.
+
+**The question is the text to the left, but the left probe is easily fooled**, in two ways
+that both invent a question that is not on the form and split one real question in half:
+
+* A wrapped question label is read again on its second line — page 2 prints
+  "Employment/" and then "Business Type" beneath it at the same margin — so the probe sees
+  only the tail. That split one 9-option pick-one into two, and two halves each elect their
+  own winner, turning a double tick into two valid-looking answers instead of one
+  over-ticked question.
+* An option sitting a few points lower than its siblings starts a new row, so the probe
+  sweeps left across the options already claimed and reports *their* printed words as a
+  question: "Other (Please specify)" became a question called "Import/Export Manufacturing
+  Agriculture Trading" — the four options next to it.
+
+`_same_question()` rejects both: text that is the tail of the current question, or that is
+exactly the words of options already claimed, is not a new question.
+
+**A question can also be printed *above* its options**, and then there is nothing to the
+left at all. Page 3 prints "What would you like to apply for? (Please select)" and puts
+Credit Card / Personal Loan / Ready Cash / Car Loan on the next line, starting at the page
+margin — so all four were inherited by the question above them, the HBL Digital Banking
+Yes/No, which both hid a real question and gave that one six options. The above-probe that
+fixes it is deliberately narrow: it runs only for a row that opens with a tick box at the
+page margin, because the line above an arbitrary tick box is usually the previous row's
+own fields ("Designation", "Nearest Landmark", "Branch Code") and a general above-probe
+invents questions that are not on the form.
+
+**An option label ends at a 4pt gap.** Measured over every option on this form, the widest
+gap *inside* a real label is 1.95pt ("Parent Ownership", "Armed Forces") and nothing at all
+falls between 2 and 6pt. The single gap above that is 6.89pt, on page 9, where the "No" of
+*Landline Exception Required* is followed by the next question — "Basic Applicant's Salary
+is Credited in HBL A/c:" — printed on the same row. The old 11pt rule swallowed that
+question into the option label, so page 9 reported one four-option question instead of two
+Yes/No ones, and a whole question was invisible. 4pt sits in the empty band between the two
+populations.
+
+**A section heading is not a question, except when it is.** Page 3's "Car Loan Category"
+row sits close enough under its own "Car Loan" heading that both lines land in the probe
+window, naming the question "Car Loan Car Loan Category". But the heading cannot simply be
+dropped: on the same page the "Credit Card" row prints its five card options with nothing
+to their left *but* that heading, and dropping it handed all five options to the previous
+question. So a heading is discarded only when the row has a label of its own to fall back
+on — and a row whose own text is a bare parenthetical, like page 3's "(Mobile Banking,
+Internet Banking and Direct Transfer)…", counts as having none, since an opening bracket
+says the stem is missing.
+
+**How far left to look depends on which box it is.** The first tick box of a row has
+nothing else on that row to confuse the probe, so whatever is printed to its left is its
+question — and these questions are long: "Is the customer a Politically Exposed Person
+(PEP) or a Family Member/Close Relative/Associate of a PEP?" runs 415pt before its Yes box,
+and a 300pt window truncated it to "Person (PEP) or a Family Member/…". Later boxes on the
+row keep the tighter window, because for them the text further left belongs to options
+already claimed.
+
+**A section heading is text on the form's own heading strip.** Styling does not identify
+one: requiring teal *and* bold leaves whole blocks unsectioned, because "Residential
+Address", "Work Address" and "Permanent Address" are bold but grey while "Financial
+Supporter Details for Housewives" is teal but not bold. Relaxing to a size threshold
+instead loses "For Bank Use Only" at 10pt and promotes the two document-title lines into
+sections. What actually separates a heading from the title is the pale strip printed
+behind it — and the title has none. The strip test needs one guard: input grids sit on the
+same strips and print placeholder glyphs inside their cells, so the IBAN's `P K` and
+`H A B B 0` become sections unless headings are also required to start at the page margin
+(x0 27–41; the glyphs are indented to 72–320). Page 4 still needs the teal-and-bold test as
+well — its headings carry no strip, and `UNDERTAKING` is centred.
+
+**Character grids have to be recognised in order to be thrown away.** A date grid's cells
+are ~11pt wide, which is inside the width that identifies a tick box, so without the
+even-pitch run test every `D D M M Y Y Y Y` cell on the form would be harvested as its own
+tick box. Entry boxes matter for a second reason: one ends whatever question was running,
+so an entry box sitting between two questions is what stops the first question's name
+leaking onto the second one's options.
+
+**Printed rules must be stripped from the ink layer.** Box borders survive the template
+subtraction as 1px slivers wherever registration is off by a pixel. A table rule 116pt wide
+leaves ~480 such pixels — more ink than a real tick — so an empty box reads as marked.
+Handwriting contains no 80px-long run that is only a few pixels thick, which makes the two
+separable on shape alone.
+
+**A scan's page box is not a paper size.** Registration renders both the template and the
+scan at a fixed dpi and matches ORB features between them — which silently assumes the two
+pages describe the same piece of paper. Some scanner apps write one PDF point per image
+pixel instead of fitting the image to a paper size: `Forms/Form 3.pdf` is a 2019×2944
+**point** page — 28 by 41 inches — carrying an image barely larger than one whose page is
+595×842pt. Rendered at the same dpi it comes out 3.4× the template's size, and ORB's
+pyramid spans 3.58× (`nlevels=8, scaleFactor=1.2`), so the two images share almost no
+feature scales. Every page of that form failed: 8, 10 and 30 inliers against a gate of 25.
+Rendering each scan page to the template's width in points instead fits 119, 71 and 372.
+A page already within 2% of the template's size is left alone, so this cannot perturb a
+scan that was registering correctly.
+
+**A photographed form is not flat.** A homography maps one plane onto another, and paper
+lying on a desk curls. The failure is not a global one and the global numbers do not show
+it: page 9 of that same form fitted to 0.16px of residual overall while the bottom band of
+it found only 13% of its printing. So a page that fails the gate gets one rescue pass —
+a grid of tiles, each phase-correlated against the template to give a local shift, the
+silent tiles filled from their neighbours and the whole field smoothed, then applied as a
+displacement map. It lifted the three failing pages from 0.775/0.777/0.780 coverage to
+0.874/0.881/0.894, and page 9's readings then verified 9 out of 9 against the paper.
+
+Two things keep that from becoming a way to launder a bad page: it runs **only** on a page
+that has already failed, and its result is kept **only** if coverage measurably improves.
+Neither sample scan that registered cleanly is touched by it, and both still produce
+byte-identical output.
 
 **A bad page must fail loudly.** A misregistered page does not produce slightly wrong
-data, it reads ink from the wrong boxes. Every page is gated on coverage (≥0.80 of
-template printing found underneath) and residual offset (≤4px). Note that the obvious
-metrics are the wrong ones: IoU reads 0.18 on a page aligned to 0.15px, and inlier count
-says how confident the fit was, not how correct — page 2 of the sample has 29 inliers and
-aligns to 1.0px.
+data, it measures ink from the wrong rectangles. Every page is gated on coverage (≥0.80 of
+template printing found underneath) and residual offset (≤4px), and every box on a page
+that fails is flagged regardless of its own score. Note that the obvious metrics are the
+wrong ones: IoU reads 0.18 on a page aligned to 0.15px, and inlier count says how confident
+the fit was, not how correct — page 2 of the sample has 29 inliers and aligns to 1.0px.
 
 **Page order is verified, not assumed.** Each page is matched against the template it is
 expected to be, and only if that fails is the full search run. Scoring candidates by raw
@@ -279,78 +320,39 @@ removed and page 4 rotated 180°: the swap was detected and recovered, the missi
 flagged, and the upside-down page silently corrected — ORB is rotation-invariant, so the
 homography absorbs the flip.
 
-**Batching is the only performance lever.** On CPU (no GPU) a distinct image costs
-~120s almost regardless of size, and the 3B model is no faster than the 7B. Ten fields
-stacked into one numbered montage costs ~19s/field — about an hour for a full form.
-The JSON **schema** on the Ollama request is required, not cosmetic: with a bare
-`format: "json"` the model emitted two keys and stopped.
-
-Measured again later, the per-image cost is what dominates: five page-1 montages cost
-224/186/189/186/180s, and the 5-strip half-empty one cost the same as the full ones — the
-noise between two identical requests (186 vs 224s) exceeds the difference between a full
-image and a half-empty one. Packing more strips per image by trimming the 60% of each
-montage that is white padding did cut 5 images to 3, but corrupted 3 of 26 fields and
-manufactured exactly the format-valid single-character errors that are hardest to detect.
-Not worth it; the montage is left alone.
-
-**Two readers, routed by field type.** A general VLM reads cursive well *because* it knows
-the language — shown a blurry scrawl it recovers "Fountain". That same prior is what makes
-it invent a digit: a CNIC has no vocabulary to fall back on, so `35810` came back as
-`35820`, well-formed and therefore invisible to every format check. An OCR model has no
-such prior and simply copies characters. Measured on page 1:
-
-| | structured (16) | words (28) |
-|---|---|---|
-| `qwen2.5vl:7b` (8.3B) | 14 (87%) | **27 (96%)** |
-| `glm-ocr` (1.1B) | **16 (100%)** | 22 (79%) |
-
-So numeric fields go to the OCR model and words to the VLM — 43/46 → 44/46, and 18.2 min
-→ 11.2, because the small model is 2.3x faster on the fields it owns. The routing is free:
-the template established every field's type at schema time.
-
-Prompting cannot substitute for this. The expected shape of every value is already in the
-prompt (`describe()`), and pushing harder — numeric-only batches, a prompt forbidding
-"plausible" answers, double row height — scored **12/16** and began attaching values to the
-wrong strip. The failure was never classification; the model knew it was reading a CNIC.
-It could not see the digit.
-
-**A montage is a shared canvas, so reads are not independent.** Changing which fields share
-an image changes answers for fields whose own pixels did not move: routing the numeric
-fields away re-rolled the text reads, costing `Father's Name` in one run, `Mother's Maiden
-Name` in another, and nothing in a third. Nothing about a strip's own resolution changed in
-any of them. This is the main reason a score moves by a field or two between runs, and it is
-the cost of batching — which is not optional on CPU.
-
-**A wrapped answer is read as one strip, on purpose.** Left as two adjacent strips, the two
-Next-of-Kin address lines were read as a single value: the whole address came back in the
-first box and the second came back empty, which then flagged a box holding 19,092px of ink
-as "ink present but read as empty". The crops were not at fault — they do not overlap by a
-single point — the two lines simply look like one line of handwriting.
-
-Splitting the pair across separate images fixed the empty box but cost accuracy: line 1
-alone reads `Block B`, whereas with `Gulshan-e-Iqbal` visible after it the same pixels read
-`Block 6` — following a street name, a block *number* is what fits. So the context is worth
-having, and `field_strip()` supplies it deliberately: a continuation is stacked beneath its
-parent, separated by white rather than the montage's black rule, and the prompt says
-"written across 2 lines - read them as one value". The continuation is then not a batch item
-at all, so it costs no extra call and no extra image, and it is recorded as
-`read-with-parent` rather than as a filled box that came back empty.
-
-Ground truth was transcribed box-by-box, so `evaluate.py` joins a parent and its
-continuation before scoring; otherwise both halves would count as misses purely because of
-where the line break happened to be recorded.
+**The Urdu column repeats some boxes.** The form prints an Urdu column on the right that
+duplicates a few tick boxes verbatim. They are the same datum drawn twice, so the
+right-hand copy is flagged at schema time and skipped when reading — otherwise the same
+answer is reported twice, once with no option name.
 
 ---
 
 ## Output
 
-`build/output/<doc>.json` carries one record per field with `value`, `raw`, `type`,
-`source` (`checkbox-cv` / `vlm-batch` / `vlm-recheck` / `read-with-parent` / `ink-gate`),
-`model` (which reader produced it), `confidence`, `valid`, `note` and `needs_review`,
-plus an `answers` view
-grouped by form section, the per-page alignment verdicts, and any cross-field
-contradictions. `<doc>.csv` is the same records flattened for review in Excel.
+**Everything comes out in the order the form prints it** — down each page, then left to
+right across each row, under the form's own section headings. That is not presentation
+polish: the output is checked against the paper form by a human reading top to bottom, and
+the natural alternative, field-id order, is alphabetical. It put page 3's "Advance
+Booking" above "Car Loan Category" and scattered the four Car Loan questions across three
+different places in the list, so verifying a page meant hunting for each question instead
+of following it down the page. Position is carried on every record (`page`, `y`, `x`) and
+one ordering function is applied to the box list, the question list, the CSV and the UI,
+so the four cannot drift apart.
 
-Nothing is silently dropped or silently corrected. Repairs are one-directional — a
-letter/digit substitution is accepted only when it turns an invalid value into a valid
-one — and every change is recorded in `note`.
+`build/output/<doc>.json` carries two views of the same reading:
+
+* `checkboxes` — one record per box: `option`, `question`, `ticked`, `score`,
+  `interior`, `halo`, `measured_from`, `confidence`, `select_mode`, `page_problems`,
+  `needs_review`, and a `note` when a box was measured and rejected ("ink around the box
+  but none inside it — not a mark").
+* `questions` — one record per question, **including the ones nothing was ticked on**:
+  the options it offers, which were ticked (`answer` is empty for "nothing ticked"), and
+  a `note` when the reading is doubtful. This is how a form is actually read, and it is
+  where the interesting failure shows up: two ticks in a pick-one question is one
+  over-ticked question, not two independently plausible boxes.
+
+`<doc>.csv` is the per-box records flattened for review in Excel.
+
+Nothing is silently dropped or silently corrected. A box whose mark was faint, off-centre,
+or seen only in the halo is reported with its measurement attached, so a human looks at a
+short list instead of the whole form.

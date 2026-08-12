@@ -1,16 +1,19 @@
 """
-Phase A - Template schema harvest.
+Phase A - harvest the tick boxes from the BLANK template PDF.
 
-Reads the BLANK template PDF (a true digital/vector PDF) and derives the complete
-field schema automatically: every input box, its type, its geometry in PDF points,
-and its label - taken from the template's own text + vector layers.
+The template is a true vector PDF with a live text layer, so it tells us - exactly and
+for free - where every tick box is, which question it belongs to, what its option is
+called, and whether the question is pick-one or pick-many. Nothing has to be guessed
+from a scan, and nothing has to be read by a model.
 
-Why this works: in the blank template every fillable area is drawn as a
-white-filled rectangle, fill == (1,1,1). Printed chrome (rules, shading, the Urdu
-glyph outlines that masquerade as tiny boxes) is drawn in other colours, so a
-single colour test separates "places a human writes" from "printing".
+Why a white rectangle is a box: in this template every place a human writes or ticks is
+drawn as a white-filled rect, fill == (1,1,1). Printed chrome (rules, shading, the Urdu
+glyph outlines that masquerade as tiny boxes) is drawn in other colours, so one colour
+test separates the two. A tick box is then simply a lone white rect narrower than
+CHECKBOX_MAX_W - wider ones are entry boxes and evenly-pitched runs are character grids,
+both of which are recognised here only so they can be discarded.
 
-Output: build/template_schema.json
+Output: build/checkbox_schema.json
 """
 from __future__ import annotations
 
@@ -18,23 +21,22 @@ import json
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 
 import fitz
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLANK = os.path.join(ROOT, "Forms", "Account_Opening_Form_blank template.pdf")
-OUT = os.path.join(ROOT, "build", "template_schema.json")
+OUT = os.path.join(ROOT, "build", "checkbox_schema.json")
 
 # ---------------------------------------------------------------- tuning knobs
-WHITE_TOL = 0.02        # how close fill must be to pure white
+WHITE_TOL = 0.02         # how close fill must be to pure white
 MIN_W, MIN_H = 4.0, 6.0  # ignore vector dust
 MAX_H = 45.0             # tallest input area (signature / stamp blocks reach ~35)
 BLOCK_MIN_H = 20.0       # at/above this a box is a signature-or-stamp sized block
 CELL_MAX_W = 21.0        # widest char-grid cell (Reference Name cells are 19.5)
 CHECKBOX_MAX_W = 14.0    # a lone box this narrow is a tick box, not an entry box
 ROW_TOL = 3.0            # y0 within this => same visual row
-PITCH_TOL = 1.8          # spacing regularity for a char-grid run
 DEDUPE_TOL = 1.5         # near-identical rects are the same box
 
 # Teal used for section headings, RGB approx (0.0, 0.662, 0.591)
@@ -81,21 +83,17 @@ class Box:
 
 
 @dataclass
-class Field:
+class Checkbox:
     id: str
     page: int
-    kind: str                    # text | grid | checkbox
-    label: str
-    rect: list                   # union bbox
-    section: str = ""
-    cells: list = field(default_factory=list)   # grid only: per-character rects
-    grid_hint: str = ""          # grid only: e.g. "DDMMYYYY" from template glyphs
-    group: str = ""              # checkbox only: the question it belongs to
-    table: str = ""              # table cells only: the table's caption
-    mirror: bool = False         # a right-hand Urdu-column duplicate of another field
-    select_mode: str = ""        # checkbox only: "one" | "many" (from the form's own wording)
+    label: str                   # the option printed beside the box ("Male", "Yes")
+    rect: list                   # box geometry in PDF points
+    section: str = ""            # the form's own heading above it
+    group: str = ""              # the question this option belongs to
+    select_mode: str = ""        # "one" | "many", taken from the form's own wording
+    mirror: bool = False         # a right-hand Urdu-column duplicate of another box
     row_y: float = 0.0
-    continuation_of: str = ""    # this box is the second line of that field's answer
+    kind: str = "checkbox"       # constant; kept so consumers can assert on it
 
 
 # ------------------------------------------------------------- vector harvest
@@ -140,7 +138,12 @@ def group_rows(boxes: list[Box]) -> list[list[Box]]:
 
 def split_runs(row: list[Box]) -> list[list[Box]]:
     """Split a row into evenly-pitched runs of same-width narrow cells (char grids)
-    versus standalone boxes."""
+    versus standalone boxes.
+
+    This matters even though grids are thrown away: a date grid's cells are ~11pt wide,
+    which is inside CHECKBOX_MAX_W, so without the run test every "D D M M Y Y Y Y" cell
+    on the form would be harvested as its own tick box.
+    """
     runs: list[list[Box]] = []
     cur: list[Box] = [row[0]]
     for prev, b in zip(row, row[1:]):
@@ -170,14 +173,14 @@ def page_words(page):
     as the tokens "isthe" and "thisform", and page 2 has "EmploymentStatus". The space is
     still on the page - it is a ~1pt gap between glyphs - so a word is cut at a wide gap
     as well as at a real space character. Without this the gap is invisible to every
-    consumer and the label reaches the UI with the words run together.
+    consumer and the option name reaches the UI with the words run together.
     """
     out = []
     for blk in page.get_text("rawdict")["blocks"]:
         for line in blk.get("lines", []):
             # One character stream per line, not per span. A word is routinely split across
             # spans by styling - "Female" arrives as "F" then "emale" - and flushing at a
-            # span boundary turns that into two words, so the label reads "F emale".
+            # span boundary turns that into two words, so the option reads "F emale".
             chars = [(ch, sp.get("size", 10.0))
                      for sp in line.get("spans", []) for ch in sp.get("chars", [])]
             cur, box, prev_right = "", None, None
@@ -238,12 +241,11 @@ def page_sections(page) -> list[tuple[float, str]]:
     test that separates a heading from the document title, which is styled identically
     (12.2pt, bold) but has no strip behind it.
 
-    Styling alone does not work, which is why this was rewritten. Requiring teal *and*
-    bold left 24 fields unsectioned: "Residential Address", "Work Address" and
-    "Permanent Address" are bold but grey, while "Additional Information for Landlords"
-    and "Financial Supporter Details for Housewives" are teal but not bold. Relaxing to
-    a size threshold instead loses "For Bank Use Only" at 10pt and promotes the two
-    title lines into sections.
+    Styling alone does not work. Requiring teal *and* bold leaves whole blocks
+    unsectioned: "Residential Address", "Work Address" and "Permanent Address" are bold
+    but grey, while "Financial Supporter Details for Housewives" is teal but not bold.
+    Relaxing to a size threshold instead loses "For Bank Use Only" at 10pt and promotes
+    the two title lines into sections.
     """
     bands = band_rects(page)
     heads = []
@@ -295,49 +297,16 @@ def section_for(y: float, heads: list[tuple[float, str]]) -> str:
     return cur
 
 
-GRID_GLYPH = re.compile(r"^[DMY]$")
-
-
-def grid_hint(cells: list[Box], words) -> str:
-    """If the template prints D/M/Y placeholders inside the cells, recover them -
-    that identifies the grid as a date and fixes the component order."""
-    hint = []
-    for c in cells:
-        found = ""
-        for x0, y0, x1, y1, t in words:
-            if not GRID_GLYPH.match(t):
-                continue
-            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-            if c.x0 - 1 <= cx <= c.x1 + 1 and c.y0 - 3 <= cy <= c.y1 + 3:
-                found = t
-                break
-        hint.append(found)
-    joined = "".join(hint)
-    return joined if joined.strip() else ""
-
-
 # ----------------------------------------------------------- label assignment
 STOP = {"", "-", "/", ":", "|"}
 
-
-def text_in(words, x0, y0, x1, y1) -> str:
-    """Words whose centre falls inside the probe window, left to right."""
-    hits = []
-    for wx0, wy0, wx1, wy1, t in words:
-        cx, cy = (wx0 + wx1) / 2, (wy0 + wy1) / 2
-        if x0 <= cx <= x1 and y0 <= cy <= y1 and t not in STOP:
-            hits.append((wx0, t))
-    hits.sort()
-    return " ".join(t for _, t in hits)
-
-
 # This template sets text with typographic ligatures and curly quotes, so the text
-# layer yields "Veriﬁed" (U+FB01) and "Father’s". Left alone they leak into field names
+# layer yields "Veriﬁed" (U+FB01) and "Father’s". Left alone they leak into option names
 # and break plain-ASCII consumers such as the Windows console and most CSV readers.
 TYPOGRAPHY = str.maketrans({
     "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl",
     "ﬅ": "st", "ﬆ": "st", "‘": "'", "’": "'",
-    "“": '"', "”": '"', "–": "-", "—": "-", " ": " ",
+    "“": '"', "”": '"', "–": "-", "—": "-", " ": " ",
 })
 
 
@@ -353,8 +322,8 @@ def clean_label(s: str) -> str:
                " ", s, flags=re.I)
     # An unclosed bracket means the probe clipped a printed instruction that runs onto
     # another line - "Nature of Business (Please select and" is really "(Please select and
-    # provide details)". The instruction is not part of the field's name either way, and
-    # the probe cannot reach the closing line without swallowing neighbouring rows.
+    # provide details)". The instruction is not part of the question either way, and the
+    # probe cannot reach the closing line without swallowing neighbouring rows.
     if s.count("(") > s.count(")"):
         s = s[:s.rindex("(")].strip()
     # Urdu is drawn as vector outlines, so a bilingual label often leaves the
@@ -366,22 +335,39 @@ def clean_label(s: str) -> str:
 
 
 LEFT_LIMIT = 300.0
+# How far left the FIRST tick box of a row may look for its question. A row that opens
+# with a tick box has nothing else on it to confuse the probe - whatever is printed to
+# its left is the question - and the questions are long: "Is the customer a Politically
+# Exposed Person (PEP) or a Family Member/Close Relative/Associate of a PEP?" runs 415pt
+# before its Yes box, and LEFT_LIMIT alone truncated it to "Person (PEP) or a Family
+# Member/Close Relative/Associate of a PEP?". Later boxes on the row keep the tighter
+# limit, because for them the text further left belongs to the options already claimed.
+FIRST_LEFT_LIMIT = 460.0
 RIGHT_LIMIT = 190.0
-MAX_GAP = 11.0       # gap that ends a checkbox's option label
+# Gap that ends a tick box's option label. Measured over every option on this form: the
+# widest gap *inside* a real label is 1.95pt ("Parent Ownership", "Armed Forces"), and
+# nothing at all falls between 2 and 6pt. The one gap above that is 6.89pt, on page 9,
+# where "No" is followed by the next question - "Basic Applicant's Salary is Credited in
+# HBL A/c:" - which the old 11pt rule swallowed into the option, hiding a whole question.
+# 4pt sits in the empty band between the two populations, twice the widest real gap.
+MAX_GAP = 4.0
 # The left probe needs a far looser gap: Urdu on this form is drawn as vector
-# outlines, not text, so a bilingual label like "CIF Opening Date <urdu> CIF"
-# leaves a wide hole in the text layer that a tight rule would cut at.
+# outlines, not text, so a bilingual question like "Gender <urdu>" leaves a wide
+# hole in the text layer that a tight rule would cut at.
 MAX_GAP_LEFT = 45.0
 LINE_TOL = 4.0       # y-centre spread within one printed line
+# A question printed above its options sits within one row gap of them.
+ABOVE_MAX_DY = 17.0
+ABOVE_REACH = 320.0
 
 
 def lines_in(words, x0, y0, x1, y1) -> list[list[tuple[float, float, str]]]:
     """Words whose centre falls in the window, grouped into printed lines and
     returned top-to-bottom, each line ordered left-to-right.
 
-    Reading order matters: labels here routinely wrap over two or three lines
-    ("Passport No. (Foreign nationals holding a valid Pakistani visa only)"), and
-    sorting by x alone shuffles them into nonsense.
+    Reading order matters: questions here routinely wrap over two or three lines
+    ("Do you have any other relationship with the Bank / DFI?"), and sorting by x
+    alone shuffles them into nonsense.
     """
     buckets: list[tuple[float, list]] = []
     for wx0, wy0, wx1, wy1, t in words:
@@ -401,7 +387,7 @@ def lines_in(words, x0, y0, x1, y1) -> list[list[tuple[float, float, str]]]:
 
 
 def probe_right(words, b: Box, stop_x: float):
-    """Option label printed to the right of a checkbox.
+    """Option label printed to the right of a tick box.
 
     Bounded three ways: by the next box on the row, by RIGHT_LIMIT, and - the one
     that actually matters - by the first wide gap. Without the gap rule the last
@@ -435,20 +421,31 @@ def probe_right(words, b: Box, stop_x: float):
     return clean_label(" ".join(out)), end
 
 
-def probe_left(words, b: Box, start_x: float) -> tuple[str, str]:
-    """Label printed to the left of a text/grid field. Same gap rule, walked
+def probe_left(words, b: Box, start_x: float, limit: float = LEFT_LIMIT,
+               headings: frozenset = frozenset()) -> tuple[str, str]:
+    """The question printed to the left of a tick box. Same gap rule, walked
     right-to-left away from the box.
 
     Returns (cleaned, raw). The raw form is kept because the parentheticals that
     clean_label strips - "(Select one)", "(Select all that apply)" - are exactly
-    what tells us whether a checkbox group is radio or multi-select.
+    what tells us whether the group is radio or multi-select.
+
+    A section heading caught in the window is dropped, but only when the row has a label
+    of its own to fall back on. Page 3's "Car Loan Category" row sits close enough under
+    its own "Car Loan" heading for both lines to land in the probe window, which named
+    the question "Car Loan Car Loan Category".
+
+    It cannot be dropped unconditionally, because on this form a heading is sometimes the
+    only question there is: the "Credit Card" row prints its five card options with
+    nothing to their left but that heading, and dropping it handed all five to the
+    previous question. Same for a row whose own text is a bare parenthetical - page 3's
+    "(Mobile Banking, Internet Banking and Direct Transfer)..." is an explanation of the
+    heading above it, not a question that can stand alone - which is exactly what an
+    opening bracket says.
     """
-    # Cap the vertical reach. Signature and stamp blocks are ~31pt tall, and a pad
-    # proportional to that spans whole neighbouring rows - which is how "Approved By"
-    # became "Yes Approved By Date Received D D M M Y Y Y Y P.A. No.".
     pad = min(b.h * 0.55, 7.0)
-    lo = max(b.x0 - LEFT_LIMIT, start_x)
-    out = []
+    lo = max(b.x0 - limit, start_x)
+    out: list[tuple[str, bool]] = []
     for line in lines_in(words, lo, b.y0 - pad, b.x0 - 1.0, b.y1 + pad):
         taken, prev = [], None
         for wx0, wx1, t in reversed(line):
@@ -457,9 +454,34 @@ def probe_left(words, b: Box, start_x: float) -> tuple[str, str]:
             taken.append(t)
             prev = wx0
         if taken:
-            out.append(" ".join(reversed(taken)))
-    raw = " ".join(out)
+            text = " ".join(reversed(taken))
+            out.append((text, clean_label(text) in headings))
+
+    body = " ".join(t for t, is_head in out if not is_head)
+    raw = body if body and not clean_label(body).startswith("(") \
+        else " ".join(t for t, _ in out)
     return clean_label(raw), raw
+
+
+def probe_above(words, b: Box) -> str:
+    """The question printed on the line above a tick box.
+
+    Used only for a row that opens with a tick box at the page margin, because that is
+    the one shape where a question cannot be to the left: page 3 prints "What would you
+    like to apply for? (Please select)" and then puts Credit Card / Personal Loan /
+    Ready Cash / Car Loan on the next line, starting at the margin. With nothing to the
+    left, those four options were inherited by the question above them - the HBL Digital
+    Banking Yes/No - which both hid a real question and gave that one six options.
+
+    Deliberately not tried for every box: the line above an arbitrary tick box is usually
+    the previous row's own fields ("Designation", "Nearest Landmark", "Branch Code"), so
+    a general above-probe invents questions that are not on the form.
+    """
+    lines = lines_in(words, b.x0 - 4.0, b.y0 - ABOVE_MAX_DY,
+                     b.x0 + ABOVE_REACH, b.y0 - 1.0)
+    if not lines:
+        return ""
+    return clean_label(" ".join(t for _, _, t in lines[-1]))
 
 
 def _squash(s: str) -> str:
@@ -508,13 +530,20 @@ def select_mode_of(raw: str) -> str:
     return ""
 
 
-def build_page(page, pno: int, carry: dict) -> list[Field]:
+def build_page(page, pno: int, carry: dict) -> list[Checkbox]:
     """carry: mutable dict holding the last checkbox group seen, so that groups can
-    span rows (Education, Property Status, Source of Income ...)."""
+    span rows (Education, Property Status, Source of Income ...).
+
+    Non-checkbox boxes are still classified, even though none of them is emitted: an
+    entry box ends whatever question was running, and it moves the frontier that decides
+    which printed text is still unclaimed. Ignoring them entirely would let a question
+    leak across the entry box that separates it from the next one.
+    """
     words = page_words(page)
     heads = page_sections(page)
+    head_names = frozenset(name for _, name in heads)
     boxes = harvest_white_rects(page)
-    fields: list[Field] = []
+    found: list[Checkbox] = []
 
     for row in group_rows(boxes):
         # Collapse the row into units: char-grid runs stay together, everything
@@ -539,268 +568,62 @@ def build_page(page, pno: int, carry: dict) -> list[Field]:
             nxt = units[idx + 1][1][0].x0 if idx + 1 < len(units) else 1e9
             bbox = Box(min(b.x0 for b in run), min(b.y0 for b in run),
                        max(b.x1 for b in run), max(b.y1 for b in run))
-            sect = section_for(bbox.y0, heads)
 
-            if kind == "checkbox":
-                # text sitting between the frontier and this box is a NEW question
-                q, q_raw = probe_left(words, bbox, frontier)
-                if q and not _same_question(q, carry):
-                    carry["group"] = q
-                    carry["mode"] = select_mode_of(q_raw)
-                    carry["opts"] = []
-                opt, end = probe_right(words, bbox, nxt)
-                fields.append(Field(
-                    id="", page=pno, kind="checkbox", label=opt, rect=bbox.as_list(),
-                    section=sect, group=carry.get("group", ""),
-                    select_mode=carry.get("mode", ""), row_y=round(bbox.y0, 1),
-                ))
-                # remembered so the next row can tell a real question from these options
-                carry.setdefault("opts", []).append(opt)
-                frontier = max(end, bbox.x1)
-            else:
-                # A signature/stamp block is tall enough to sit beside two or three
-                # printed rows; its own caption is the topmost one, so probe only the
-                # upper slice instead of the whole height.
-                probe_box = bbox
-                if kind == "block":
-                    probe_box = Box(bbox.x0, bbox.y0, bbox.x1,
-                                    bbox.y0 + bbox.h * 0.45)
-                lab = (probe_left(words, probe_box, frontier)[0]
-                       or probe_above(words, probe_box))
-                fields.append(Field(
-                    id="", page=pno, kind=kind, label=lab, rect=bbox.as_list(),
-                    cells=[b.as_list() for b in run] if kind == "grid" else [],
-                    grid_hint=grid_hint(run, words) if kind == "grid" else "",
-                    section=sect, row_y=round(bbox.y0, 1),
-                ))
+            if kind != "checkbox":
                 frontier = bbox.x1
-                carry["group"] = ""   # a text field ends any checkbox group
+                carry["group"] = ""       # an entry box ends any checkbox group
                 carry["opts"] = []
-
-    fields.extend(harvest_tables(page, pno, heads))
-    return fields
-
-
-# The SBP Annexure CF-1 exposure tables on page 4 are drawn differently from every
-# other field: one near-white outer rect per table, with the cell grid formed by
-# stroked rules inside it. They need their own harvester.
-TABLE_FILL = (0.961, 0.984, 0.980)
-
-
-def is_table_fill(fill) -> bool:
-    if fill is None:
-        return False
-    try:
-        return all(abs(c - t) < 0.02 for c, t in zip(fill[:3], TABLE_FILL))
-    except TypeError:
-        return False
-
-
-def harvest_tables(page, pno: int, heads) -> list[Field]:
-    draws = page.get_drawings()
-    words = page_words(page)
-    outers = [it["rect"] for it in draws
-              if it["type"] == "f" and is_table_fill(it.get("fill"))
-              and it["rect"].width > 120 and it["rect"].height > 30]
-
-    out: list[Field] = []
-    for T in sorted(outers, key=lambda r: (round(r.y0, 1), r.x0)):
-        hs, vs = set(), set()
-        for it in draws:
-            if it["type"] != "s":
                 continue
-            r = it["rect"]
-            if r.x0 < T.x0 - 2 or r.x1 > T.x1 + 2 or r.y0 < T.y0 - 2 or r.y1 > T.y1 + 2:
-                continue
-            if r.height < 0.6 and r.width > T.width * 0.8:
-                hs.add(round(r.y0, 1))
-            if r.width < 0.6 and r.height > T.height * 0.8:
-                vs.add(round(r.x0, 1))
-        ys = sorted({round(T.y0, 1)} | hs | {round(T.y1, 1)})
-        xs = sorted({round(T.x0, 1)} | vs | {round(T.x1, 1)})
-        if len(ys) < 3 or len(xs) < 2:
-            continue
 
-        cap_lines = lines_in(words, T.x0 - 4, T.y0 - 24, T.x1 + 6, T.y0 - 1.5)
-        caption = clean_label(" ".join(" ".join(t for _, _, t in ln) for ln in cap_lines))
+            # text sitting between the frontier and this box is a NEW question
+            q, q_raw = probe_left(words, bbox, frontier,
+                                  FIRST_LEFT_LIMIT if idx == 0 else LEFT_LIMIT,
+                                  head_names)
+            sect = section_for(bbox.y0, heads)
+            if not q and idx == 0 and bbox.x0 <= HEAD_MARGIN_X:
+                # a row that opens at the page margin carries its question above it
+                above = probe_above(words, bbox)
+                if above and above != sect:
+                    q = q_raw = above
+            if q and not _same_question(q, carry):
+                carry["group"] = q
+                carry["mode"] = select_mode_of(q_raw)
+                carry["opts"] = []
+            opt, end = probe_right(words, bbox, nxt)
+            found.append(Checkbox(
+                id="", page=pno, label=opt, rect=bbox.as_list(),
+                section=sect, group=carry.get("group", ""),
+                select_mode=carry.get("mode", ""), row_y=round(bbox.y0, 1),
+            ))
+            # remembered so the next row can tell a real question from these options
+            carry.setdefault("opts", []).append(opt)
+            frontier = max(end, bbox.x1)
 
-        # row 0 of the grid holds the column headers
-        headers = []
-        for i in range(len(xs) - 1):
-            hl = lines_in(words, xs[i] + 1, ys[0] - 1, xs[i + 1] - 1, ys[1] + 1)
-            headers.append(clean_label(" ".join(" ".join(t for _, _, t in ln) for ln in hl))
-                           or f"column {i + 1}")
-
-        for ri in range(1, len(ys) - 1):
-            for ci in range(len(xs) - 1):
-                b = Box(xs[ci], ys[ri], xs[ci + 1], ys[ri + 1])
-                out.append(Field(
-                    id="", page=pno, kind="text",
-                    label=f"{headers[ci]} (row {ri})", rect=b.as_list(),
-                    section=section_for(T.y0, heads), table=caption,
-                    row_y=round(b.y0, 1),
-                ))
-    return out
+    return found
 
 
-def probe_above(words, b: Box, limit=26.0) -> str:
-    """Header printed above the box. This is how the SBP Annexure CF-1 tables on
-    page 4 are labelled - column header on top, nothing to the left."""
-    lines = lines_in(words, b.x0 - 4.0, b.y0 - limit, b.x1 + 4.0, b.y0 - 1.0)
-    return clean_label(" ".join(" ".join(t for _, _, t in ln) for ln in lines))
-
-
-def fill_table_columns(fields: list[Field]) -> None:
-    """Second and third rows of a ruled table sit under another cell, not under the
-    header, so they inherit the column label and get a row index."""
-    for f in fields:
-        if f.label or f.kind != "text":
-            continue
-        col = [g for g in fields
-               if g.page == f.page and g.kind == "text" and g.label
-               and abs(g.rect[0] - f.rect[0]) < 6 and abs((g.rect[2] - g.rect[0]) - (f.rect[2] - f.rect[0])) < 6
-               and g.rect[1] < f.rect[1]]
-        if not col:
-            continue
-        head = max(col, key=lambda g: g.rect[1])
-        base = re.sub(r"\s*\(row \d+\)$", "", head.label)
-        n = sum(1 for g in fields if g.page == f.page and g.label.startswith(base + " (row"))
-        f.label = f"{base} (row {n + 2})"
-        f.section = head.section
-
-
-OTHERISH = re.compile(r"^(other|others)\b", re.I)
-
-
-def merge_grid_segments(fields: list[Field]) -> list[Field]:
-    """Some numbers are printed as several cell runs with a visible gutter between
-    them (Direct Debit A/c No. is 4 + 4 + 16 cells). They are one value, so stitch
-    same-row grids separated by only a gutter back together."""
-    out, drop = [], set()
-    for i, f in enumerate(fields):
-        if i in drop or f.kind != "grid":
-            continue
-        cells = list(f.cells)
-        rect = list(f.rect)
-        for j, g in enumerate(fields):
-            if j <= i or j in drop or g.kind != "grid" or g.page != f.page:
-                continue
-            if abs(g.rect[1] - rect[1]) <= ROW_TOL and 0 <= g.rect[0] - rect[2] <= 12:
-                cells += g.cells
-                rect[2], rect[3] = g.rect[2], max(rect[3], g.rect[3])
-                drop.add(j)
-        f.cells, f.rect = cells, [round(v, 2) for v in rect]
-    return [f for i, f in enumerate(fields) if i not in drop]
-
-
-def flag_urdu_mirrors(fields: list[Field]) -> None:
-    """This form prints an Urdu column on the right that repeats some tick boxes and
-    slots verbatim. They are the same datum drawn twice; flag the right-hand copy so
-    extraction reads each value once."""
-    for f in fields:
+def flag_urdu_mirrors(boxes: list[Checkbox]) -> None:
+    """This form prints an Urdu column on the right that repeats some tick boxes
+    verbatim. They are the same datum drawn twice, so flag the right-hand copy and read
+    each answer once. The copy is recognisable by having no option text of its own -
+    the Urdu beside it is vector outlines, not text - while sitting on the same row as
+    a labelled box of the same width.
+    """
+    for f in boxes:
         if f.label or f.mirror:
             continue
         fw = f.rect[2] - f.rect[0]
-        for g in fields:
-            if g is f or g.page != f.page or g.kind != f.kind or not g.label or g.mirror:
+        for g in boxes:
+            if g is f or g.page != f.page or not g.label or g.mirror:
                 continue
             if abs(g.rect[1] - f.rect[1]) <= 2.5 and abs((g.rect[2] - g.rect[0]) - fw) <= 1.5 \
                     and g.rect[2] < f.rect[0]:
                 f.label = f"{g.label} (Urdu column)"
                 f.group = g.group
                 f.section = g.section
+                f.select_mode = g.select_mode
                 f.mirror = True
                 break
-
-
-def fill_specify_boxes(fields: list[Field]) -> None:
-    """A text box sitting immediately right of an "Other" checkbox is that option's
-    free-text slot - carry the group in so it is self-describing.
-
-    This overrides any label already guessed: the header-above fallback tends to
-    grab whatever paragraph happens to sit over these inline slots.
-    """
-    for f in fields:
-        if f.kind != "text" or f.table:
-            continue
-        for g in fields:
-            if g.page != f.page or g.kind != "checkbox" or not OTHERISH.match(g.label or ""):
-                continue
-            if abs(g.rect[1] - f.rect[1]) <= ROW_TOL and 0 < f.rect[0] - g.rect[2] < 190:
-                stem = g.group or g.section
-                f.label = f"{stem} - Other (specify)" if stem else "Other (specify)"
-                f.section = g.section
-                break
-
-
-def fill_continuations(fields: list[Field]) -> None:
-    """A wide unlabelled text box directly under a labelled one of similar width is
-    that field's second line (Next of Kin address, permanent address...).
-
-    The width guard matters: without it, narrow boxes that merely happen to sit
-    below a long field - "Other (specify)" slots, Number of Dependents - get
-    mislabelled as continuations of it.
-    """
-    for f in fields:
-        if f.label or f.kind != "text":
-            continue
-        fw = f.rect[2] - f.rect[0]
-        best, bestdy = None, 1e9
-        for g in fields:
-            if g.page != f.page or not g.label or g.kind != "text":
-                continue
-            gw = g.rect[2] - g.rect[0]
-            dy = f.rect[1] - g.rect[3]
-            if 0 <= dy < 14 and abs(g.rect[0] - f.rect[0]) < 60 and dy < bestdy \
-                    and min(fw, gw) / max(fw, gw) > 0.7:
-                best, bestdy = g, dy
-        if best is not None:
-            f.label = f"{best.label} (cont.)"
-            f.section = best.section
-
-
-CONT_MAX_DY = 14.0      # a wrapped line follows within one row gap
-CONT_MIN_INDENT = 5.0   # ...and starts left of its parent, at the page margin
-
-
-def link_continuations(fields: list[Field]) -> None:
-    """Link a text box that is really the second line of the box above it.
-
-    fill_continuations() covers the case where the wrapped line came out of labelling
-    with no label at all. It cannot cover this one: page 1's second Next-of-Kin address
-    line sits close enough to the printed word "Address" that the label probe claims it,
-    so that function's `if f.label: continue` skips it - and the form then reports two
-    separate fields both called "Address".
-
-    The discriminator against a stacked table row is the left edge. A wrapped line
-    begins at the page margin, left of its parent, because no printed label precedes it;
-    two rows of one table column share an x0 to the decimal. That distinction is what
-    keeps page 2's Amount (PKR) and No. of Transactions pairs, and page 9's two
-    Employee No. boxes, as the separate answers they really are.
-
-    Runs after assign_ids so it can point at a real id, and so relabelling here never
-    changes an id - ground truth is keyed by id.
-    """
-    for f in fields:
-        if f.kind != "text" or not f.label or f.mirror or f.table:
-            continue
-        fw = f.rect[2] - f.rect[0]
-        best, bestdy = None, 1e9
-        for g in fields:
-            if g is f or g.page != f.page or g.kind != "text" or g.label != f.label:
-                continue
-            gw = g.rect[2] - g.rect[0]
-            dy = f.rect[1] - g.rect[3]                      # f sits below g
-            if not (0 <= dy < CONT_MAX_DY) or dy >= bestdy:
-                continue
-            if min(fw, gw) / max(fw, gw) <= 0.7:
-                continue
-            if g.rect[0] - f.rect[0] < CONT_MIN_INDENT:     # not indented: a table row
-                continue
-            best, bestdy = g, dy
-        if best is not None:
-            f.continuation_of = best.id
-            f.label = f"{f.label} (cont.)"
 
 
 def slug(s: str, fallback: str) -> str:
@@ -808,62 +631,55 @@ def slug(s: str, fallback: str) -> str:
     return s or fallback
 
 
-def assign_ids(fields: list[Field]) -> None:
+def assign_ids(boxes: list[Checkbox]) -> None:
     seen = defaultdict(int)
-    for f in fields:
-        # a checkbox is identified by group + option, so Yes/No pairs stay distinct
-        if f.kind == "checkbox" and f.group:
-            name = f"{f.group}_{f.label}"
-        elif f.table:
-            name = f"{f.table[:40]}_{f.label}"
-        else:
-            name = f.label
-        base = f"p{f.page}_{f.kind[:3]}_{slug(name, 'unlabelled')}"
+    for f in boxes:
+        # a tick box is identified by question + option, so the Yes/No pairs that repeat
+        # all over the form stay distinct from each other
+        name = f"{f.group}_{f.label}" if f.group else f.label
+        base = f"p{f.page}_cb_{slug(name, 'unlabelled')}"
         seen[base] += 1
         f.id = base if seen[base] == 1 else f"{base}__{seen[base]}"
 
 
 def main():
     doc = fitz.open(BLANK)
-    all_fields: list[Field] = []
+    boxes: list[Checkbox] = []
     for pno, page in enumerate(doc, start=1):
-        all_fields.extend(build_page(page, pno, {"group": ""}))
-    all_fields = merge_grid_segments(all_fields)
-    fill_specify_boxes(all_fields)
-    fill_continuations(all_fields)
-    fill_table_columns(all_fields)
-    flag_urdu_mirrors(all_fields)
-    assign_ids(all_fields)
-    link_continuations(all_fields)      # after ids: it stores one, and never changes one
+        boxes.extend(build_page(page, pno, {"group": ""}))
+    flag_urdu_mirrors(boxes)
+    assign_ids(boxes)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     payload = {
         "source": os.path.basename(BLANK),
         "page_size": [round(doc[0].rect.width, 2), round(doc[0].rect.height, 2)],
         "pages": len(doc),
-        "fields": [asdict(f) for f in all_fields],
+        "checkboxes": [asdict(f) for f in boxes],
     }
     with open(OUT, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=1, ensure_ascii=False)
 
-    # ------------------------------------------------------------- summary
-    by_page = defaultdict(lambda: defaultdict(int))
-    for f in all_fields:
-        by_page[f.page][f.kind] += 1
-    kinds = ["text", "grid", "checkbox", "block"]
+    # ------------------------------------------------------------------ summary
+    live = [f for f in boxes if not f.mirror]
+    per_page = defaultdict(list)
+    for f in live:
+        per_page[f.page].append(f)
     print(f"wrote {OUT}")
-    print("  page " + "".join(f"{k:>9}" for k in kinds) + f"{'total':>8}")
-    tot = defaultdict(int)
-    for p in sorted(by_page):
-        k = by_page[p]
-        print(f"{p:>6} " + "".join(f"{k[x]:>9}" for x in kinds) + f"{sum(k.values()):>8}")
-        for kk, vv in k.items():
-            tot[kk] += vv
-    print(f"{'ALL':>6} " + "".join(f"{tot[x]:>9}" for x in kinds) + f"{sum(tot.values()):>8}")
-    unl = [f for f in all_fields if not f.label]
-    print(f"\nunlabelled: {len(unl)} / {len(all_fields)}")
+    print(f"  {len(boxes)} tick boxes ({len(live)} readable, "
+          f"{len(boxes) - len(live)} Urdu-column duplicates)")
+    print(f"  {'page':>6}{'boxes':>8}{'questions':>12}")
+    for p in sorted(per_page):
+        qs = {f.group or f"__lone__{f.id}" for f in per_page[p]}
+        print(f"  {p:>6}{len(per_page[p]):>8}{len(qs):>12}")
+    unl = [f for f in boxes if not f.label]
+    print(f"  unlabelled options: {len(unl)}")
     for f in unl:
-        print(f"   p{f.page} {f.kind:9} {f.rect}")
+        print(f"    p{f.page} {f.rect}")
+    ungrouped = [f for f in live if not f.group]
+    print(f"  boxes with no question: {len(ungrouped)}")
+    for f in ungrouped[:20]:
+        print(f"    p{f.page} {f.label!r}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Extraction pipeline
+# Checkbox extraction pipeline (no model runtime: tick boxes are read by measuring ink)
 pymupdf>=1.24
 opencv-python>=4.9
 numpy>=1.26

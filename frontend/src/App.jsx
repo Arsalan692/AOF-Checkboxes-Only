@@ -1,13 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import FormShowcase from './FormShowcase.jsx'
 
 const POLL_MS = 1200
-const PILL = { high: 'High', low: 'Review' }
 const MAX_PAGES = 9
 
-const isEmpty = (v) => v === null || v === undefined || v === '' || v === 'null'
-/* "1, 2, 5" but "2-5" when they run on - a selection reads better collapsed. */
+/* "1, 2, 5" but "2-5" when they run on — a selection reads better collapsed. */
 function listPages(ps) {
   if (!ps || !ps.length) return ''
   const runs = []
@@ -20,218 +17,109 @@ function listPages(ps) {
 }
 const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
-function download(filename, text, type) {
-  const blob = new Blob([text], { type })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
-}
+/* The key a checkbox record shares with its question — the same one the backend
+   groups on (page + section + wording), so the two views line up without the server
+   sending it twice, and a question repeated on another page stays separate. */
+const qKey = (r) => `${r.page}|${r.section}|${r.question || r.option}`
 
 /* ============================ results ============================ */
 
-function ConfPill({ conf }) {
-  if (!PILL[conf]) return null
-  return <span className={`pill ${conf}`}>{PILL[conf]}</span>
+function TickMark({ on }) {
+  return (
+    <span className={`tick ${on ? 'on' : ''}`} aria-hidden="true">
+      {on && (
+        <svg viewBox="0 0 24 24" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M5 13l4 4L19 7" />
+        </svg>
+      )}
+    </span>
+  )
 }
 
-/* One field row. Clicking it reveals the exact patch of the scan the value came
-   from — the fastest way to settle whether a flagged value is actually wrong. */
-function FieldRow({ jobId, rec: incoming, onEdited }) {
+/* One option inside a question: the box as the scanner saw it, what was measured in
+   it, and whether that counted as a mark. The crop is the evidence — an ink fraction
+   on its own is not something a reviewer can argue with. */
+function OptionRow({ jobId, rec }) {
+  return (
+    <div className={`opt ${rec.ticked ? 'on' : ''} ${rec.needs_review ? 'flagged' : ''}`}>
+      <div className="opt-head">
+        <TickMark on={rec.ticked} />
+        <span className="opt-name">{rec.option || <em>unlabelled box</em>}</span>
+        <span className="opt-score" title={`interior ${rec.interior} · halo ${rec.halo}`}>
+          {(rec.score * 100).toFixed(1)}% ink
+        </span>
+        {rec.ticked && rec.confidence === 'low' && <span className="pill low">Check</span>}
+      </div>
+      {/* why a box with ink visibly near it still reads as empty */}
+      {rec.note && <div className="opt-note">{rec.note}</div>}
+      <img
+        className="opt-crop"
+        src={`/api/jobs/${jobId}/boxes/${encodeURIComponent(rec.field)}/crop.png`}
+        alt={`Tick box for ${rec.option}`}
+        loading="lazy"
+        onError={(e) => { e.currentTarget.style.display = 'none' }}
+      />
+    </div>
+  )
+}
+
+function QuestionRow({ jobId, q, options }) {
   const [open, setOpen] = useState(false)
-  const [rec, setRec] = useState(incoming)
-  const [draft, setDraft] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [editErr, setEditErr] = useState(null)
-  // a fresh extraction replaces the record underneath us
-  useEffect(() => { setRec(incoming) }, [incoming])
-
-  const showable = rec.kind !== 'checkbox'
-  const isBox = rec.kind === 'checkbox'
-
-  async function save(value) {
-    setBusy(true); setEditErr(null)
-    try {
-      const r = await fetch(`/api/jobs/${jobId}/fields/${rec.field}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value }),
-      })
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`)
-      const { field } = await r.json()
-      setRec(field); onEdited?.(field)
-    } catch (e) { setEditErr(e.message) } finally { setBusy(false) }
-  }
-
-  async function revert() {
-    setBusy(true); setEditErr(null)
-    try {
-      const r = await fetch(`/api/jobs/${jobId}/fields/${rec.field}/edit`, { method: 'DELETE' })
-      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-      const { field } = await r.json()
-      setRec(field); setDraft(field.value == null ? '' : String(field.value)); onEdited?.(field)
-    } catch (e) { setEditErr(e.message) } finally { setBusy(false) }
-  }
-
-  function toggleOpen() {
-    if (!showable) return
-    if (!open) setDraft(rec.value == null ? '' : String(rec.value))
-    setOpen((o) => !o)
-  }
-  // a wrapped second line: one answer written across two boxes on the page, so it is
-  // shown tucked under its first line rather than as another field of the same name
-  const cont = Boolean(rec.continuation_of)
-  const val = rec.kind === 'checkbox'
-    ? (rec.value ? 'Ticked' : '—')
-    : rec.value
+  const answered = q.answer.length > 0
+  const answer = q.standalone ? 'Ticked' : q.answer.join(', ')
 
   return (
-    <div className={`frow ${cont ? 'cont' : ''} ${rec.needs_review ? 'flagged' : ''} ${rec.edited ? 'edited' : ''} ${open ? 'open' : ''}`}>
-      <button
-        className="frow-main"
-        onClick={toggleOpen}
-        aria-expanded={open}
-        disabled={!showable}
-      >
-        <span className="frow-label">
-          {cont && <span className="frow-cont" aria-hidden="true">↳</span>}
-          {cont ? 'continued' : rec.label}
-          {rec.group && rec.kind === 'checkbox' && <span className="frow-group">{rec.group}</span>}
+    <div className={`qrow ${q.needs_review ? 'flagged' : ''} ${answered ? '' : 'blank'} ${open ? 'open' : ''}`}>
+      <button className="qrow-main" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+        <span className="qrow-q">
+          {q.question}
+          <span className="qrow-meta">
+            page {q.page} · {options.length} box{options.length === 1 ? '' : 'es'}
+            {q.select_mode === 'many' ? ' · select all that apply' : ''}
+          </span>
         </span>
-        <span className="frow-value">
-          {isEmpty(val)
-            ? <span className="value empty">Not filled</span>
-            : <span className="value">{String(val)}</span>}
-          {rec.edited && <span className="frow-edited" title="corrected by hand">edited</span>}
-          <ConfPill conf={rec.confidence} />
-          {showable && <span className="frow-chev" aria-hidden="true" />}
+        <span className="qrow-a">
+          {/* An unfilled question is a reading, not a gap: every box was measured and
+              none of them held a mark. Saying so is the whole point of listing it. */}
+          {answered
+            ? <span className="answer">{answer}</span>
+            : <span className="answer none">Nothing ticked</span>}
+          <span className="qrow-chev" aria-hidden="true" />
         </span>
       </button>
-      {rec.note && <div className="frow-note">{rec.note}</div>}
-      {isBox && (
-        <div className="frow-boxedit">
-          <button className="btn btn-tiny" disabled={busy} onClick={() => save(!rec.value)}>
-            {rec.value ? 'Mark as not ticked' : 'Mark as ticked'}
-          </button>
-          {rec.edited && (
-            <button className="btn btn-tiny ghost" disabled={busy} onClick={revert}>
-              Undo
-            </button>
-          )}
-        </div>
-      )}
-      {open && showable && (
-        <div className="frow-crop">
-          <img
-            src={`/api/jobs/${jobId}/fields/${rec.field}/crop.png`}
-            alt={`Scan of ${rec.label}`}
-            loading="lazy"
-          />
-          {/* Correcting a value is the point of the review list, so the box to type in sits
-              directly beneath the handwriting it is being checked against. */}
-          <div className="frow-edit">
-            <label className="frow-edit-lab" htmlFor={`ed-${rec.field}`}>Correct this value</label>
-            <div className="frow-edit-row">
-              <input
-                id={`ed-${rec.field}`}
-                className="frow-input"
-                value={draft}
-                placeholder="Type the value as written"
-                disabled={busy}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') save(draft)
-                  if (e.key === 'Escape') setDraft(rec.value == null ? '' : String(rec.value))
-                }}
-              />
-              <button
-                className="btn btn-tiny"
-                disabled={busy || draft === (rec.value == null ? '' : String(rec.value))}
-                onClick={() => save(draft)}
-              >
-                {busy ? 'Saving…' : 'Save'}
-              </button>
-              {rec.edited && (
-                <button className="btn btn-tiny ghost" disabled={busy} onClick={revert}>
-                  Undo
-                </button>
-              )}
-            </div>
-            {rec.edited && (
-              <div className="frow-was">
-                model read <span className="frow-was-v">{isEmpty(rec.edited_from)
-                  ? '(nothing)' : String(rec.edited_from)}</span>
-              </div>
-            )}
-            {editErr && <div className="frow-editerr">{editErr}</div>}
-          </div>
-          <div className="frow-meta">
-            <span>{rec.type}</span>
-            <span>page {rec.page}</span>
-            <span>{rec.source}</span>
-          </div>
+      {q.note && <div className="qrow-note">{q.note}</div>}
+      {open && (
+        <div className="qrow-opts">
+          {options.map((o) => <OptionRow key={o.field} jobId={jobId} rec={o} />)}
         </div>
       )}
     </div>
   )
 }
 
-/* Checkbox questions read better as one answer per question than as N booleans. */
-function questionRows(records) {
-  const groups = new Map()
-  for (const r of records) {
-    if (r.kind !== 'checkbox') continue
-    const key = r.group || r.label
-    if (!groups.has(key)) groups.set(key, [])
-    groups.get(key).push(r)
-  }
-  const out = []
-  for (const [question, members] of groups) {
-    const picked = members.filter((m) => m.value)
-    out.push({
-      question,
-      picked,
-      answer: picked.map((p) => p.label).join(', '),
-      needs_review: picked.some((p) => p.needs_review) || (picked.length > 1 &&
-        members.some((m) => m.select_mode === 'one')),
-      page: members[0].page,
-    })
-  }
-  return out
-}
-
-function Section({ jobId, name, fields, questions }) {
+function Section({ jobId, name, questions, byQuestion }) {
   const [open, setOpen] = useState(true)
-  const flagged = fields.filter((f) => f.needs_review).length +
-    questions.filter((q) => q.needs_review).length
-  const filled = fields.filter((f) => !isEmpty(f.value)).length + questions.filter((q) => q.picked.length).length
+  const answered = questions.filter((q) => q.answer.length).length
+  const flagged = questions.filter((q) => q.needs_review).length
 
   return (
     <div className="sect">
       <button className="sect-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
         <span className={`sect-caret ${open ? 'on' : ''}`} aria-hidden="true" />
         <span className="sect-name">{name}</span>
-        <span className="sect-count">{filled} filled</span>
+        <span className="sect-count">{answered} of {questions.length} answered</span>
         {flagged > 0 && <span className="sect-flag">{flagged} to review</span>}
       </button>
       {open && (
         <div className="sect-body">
           {questions.map((q) => (
-            <div key={q.question} className={`frow choice ${q.needs_review ? 'flagged' : ''}`}>
-              <div className="frow-main static">
-                <span className="frow-label">{q.question}</span>
-                <span className="frow-value">
-                  {q.picked.length
-                    ? <span className="value">{q.answer}</span>
-                    : <span className="value empty">Nothing ticked</span>}
-                  {q.picked.length > 1 && <span className="pill low">Multiple</span>}
-                </span>
-              </div>
-            </div>
+            <QuestionRow
+              key={qKey(q)}
+              jobId={jobId}
+              q={q}
+              options={byQuestion.get(qKey(q)) || []}
+            />
           ))}
-          {fields.map((f) => <FieldRow key={f.field} jobId={jobId} rec={f} />)}
         </div>
       )}
     </div>
@@ -240,55 +128,77 @@ function Section({ jobId, name, fields, questions }) {
 
 function Results({ job, onReset }) {
   const data = job.result
-  const [onlyFlagged, setOnlyFlagged] = useState(false)
   const jobId = job.job_id
+  // Every question is shown by default, including the ones nobody ticked. Hiding them
+  // would turn "no box was marked" into "this question does not exist", and those are
+  // the two things a reviewer most needs to tell apart.
+  const [filter, setFilter] = useState('all')        // all | answered | review
 
-  const { sections, stats } = useMemo(() => {
-    const recs = data.fields || []
-    const readable = recs.filter((r) => r.kind !== 'checkbox')
-    const qs = questionRows(recs)
-    const order = []
+  const { sections, byQuestion, stats } = useMemo(() => {
+    const boxes = data.checkboxes || []
+    const qs = data.questions || []
+
     const map = new Map()
-    for (const r of recs) {
-      const s = r.section || 'Other details'
-      if (!map.has(s)) { map.set(s, { fields: [], questions: [] }); order.push(s) }
+    for (const r of boxes) {
+      const k = qKey(r)
+      if (!map.has(k)) map.set(k, [])
+      map.get(k).push(r)
     }
-    for (const r of readable) map.get(r.section || 'Other details').fields.push(r)
+
+    // The backend hands the questions over in the order they are printed - down each
+    // page, then across each row - so grouping in arrival order reproduces the form.
+    // Sections are keyed by page as well as name because the form reuses a heading:
+    // "For Bank Use Only" opens page 1 and returns on page 9, and merging those two
+    // would drop page 9's block into the middle of page 1's.
+    const order = []
+    const bySection = new Map()
     for (const q of qs) {
-      const home = recs.find((r) => r.kind === 'checkbox' && (r.group || r.label) === q.question)
-      map.get((home?.section) || 'Other details').questions.push(q)
+      const key = `${q.page}|${q.section || 'Other'}`
+      if (!bySection.has(key)) {
+        bySection.set(key, { key, page: q.page, name: q.section || 'Other', questions: [] })
+        order.push(key)
+      }
+      bySection.get(key).questions.push(q)
     }
+
     return {
-      sections: order.map((s) => ({ name: s, ...map.get(s) })),
+      byQuestion: map,
+      sections: order.map((key) => bySection.get(key)),
       stats: {
-        total: recs.length,
-        filled: readable.filter((r) => !isEmpty(r.value)).length,
-        ticked: recs.filter((r) => r.kind === 'checkbox' && r.value).length,
-        review: recs.filter((r) => r.needs_review).length,
-        invalid: readable.filter((r) => !r.valid).length,
+        boxes: boxes.length,
+        ticked: boxes.filter((b) => b.ticked).length,
+        questions: qs.length,
+        answered: qs.filter((q) => q.answer.length).length,
+        blank: qs.filter((q) => !q.answer.length).length,
+        review: qs.filter((q) => q.needs_review).length,
       },
     }
   }, [data])
 
   const shown = useMemo(() => sections
-    .map((s) => onlyFlagged
-      ? { ...s, fields: s.fields.filter((f) => f.needs_review), questions: s.questions.filter((q) => q.needs_review) }
-      : s)
-    .filter((s) => s.fields.length || s.questions.length), [sections, onlyFlagged])
+    .map((s) => ({
+      ...s,
+      questions: s.questions.filter((q) => (
+        filter === 'all' ? true
+          : filter === 'review' ? q.needs_review
+            : q.answer.length > 0)),
+    }))
+    .filter((s) => s.questions.length), [sections, filter])
 
   const badPages = (data.alignment || []).filter((p) => !p.ok)
-  const base = (data.source_file || 'extraction').replace(/\.[^.]+$/, '')
 
   return (
-    <div className="results" >
+    <div className="results">
       <div className={`banner ${stats.review ? 'review' : 'ok'}`}>
         <span className="dot" />
-        {stats.review ? `${stats.review} field${stats.review === 1 ? '' : 's'} need review` : 'All fields passed their checks'}
+        {stats.review
+          ? `${stats.review} question${stats.review === 1 ? '' : 's'} to review`
+          : 'Every marked box read cleanly'}
         <span className="note">
-          &nbsp;&middot;&nbsp;{stats.filled} values read, {stats.ticked} boxes ticked,
-          &nbsp;{Array.isArray(data.pages_scanned)
-            ? `page${data.pages_scanned.length === 1 ? '' : 's'} ${listPages(data.pages_scanned)} scanned`
-            : `${data.pages_scanned} pages scanned`}
+          &nbsp;&middot;&nbsp;{stats.ticked} of {stats.boxes} boxes ticked across{' '}
+          {Array.isArray(data.pages_scanned)
+            ? `page${data.pages_scanned.length === 1 ? '' : 's'} ${listPages(data.pages_scanned)}`
+            : `${data.pages_scanned} pages`}
         </span>
       </div>
 
@@ -297,41 +207,58 @@ function Results({ job, onReset }) {
           <span className="dot" style={{ background: 'var(--red)' }} />
           Alignment problems on page{badPages.length > 1 ? 's' : ''}{' '}
           {badPages.map((p) => p.template_page).join(', ')}
-          <span className="note">&nbsp;&middot;&nbsp;values from {badPages.length > 1 ? 'these pages' : 'this page'} may be unreliable</span>
-        </div>
-      )}
-
-      {(data.cross_check || []).length > 0 && (
-        <div className="card xcheck">
-          <div className="card-title">Cross-field checks</div>
-          <ul>{data.cross_check.map((m) => <li key={m}>{m}</li>)}</ul>
+          <span className="note">
+            &nbsp;&middot;&nbsp;a page that did not align is measured over the wrong
+            rectangles, so its boxes cannot be trusted
+          </span>
         </div>
       )}
 
       <div className="res-bar">
         <div className="stat-row">
-          <div className="stat"><b>{stats.total}</b><span>fields</span></div>
-          <div className="stat"><b>{stats.filled}</b><span>values</span></div>
+          <div className="stat"><b>{stats.boxes}</b><span>boxes read</span></div>
           <div className="stat"><b>{stats.ticked}</b><span>ticked</span></div>
+          <div className="stat"><b>{stats.answered}</b><span>of {stats.questions} answered</span></div>
+          <div className="stat"><b>{stats.blank}</b><span>nothing ticked</span></div>
           <div className={`stat ${stats.review ? 'warn' : ''}`}><b>{stats.review}</b><span>to review</span></div>
         </div>
-        <label className="toggle">
-          <input type="checkbox" checked={onlyFlagged} onChange={(e) => setOnlyFlagged(e.target.checked)} />
-          <span>Show only fields to review</span>
-        </label>
+        <div className="seg">
+          {[['all', 'All questions'], ['answered', 'Answered only'], ['review', 'To review']].map(([k, lab]) => (
+            <button key={k} className={`seg-btn ${filter === k ? 'on' : ''}`} onClick={() => setFilter(k)}>
+              {lab}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="sections">
         {shown.length === 0
-          ? <div className="empty-note">Nothing flagged — every field passed its checks.</div>
-          : shown.map((s) => <Section key={s.name} jobId={jobId} {...s} />)}
+          ? <div className="empty-note">
+              {filter === 'review'
+                ? 'Nothing flagged — every marked box was unambiguous.'
+                : filter === 'answered'
+                  ? 'No question on these pages had a box ticked.'
+                  : 'No tick boxes on the pages that were scanned.'}
+            </div>
+          : shown.map((s, i) => (
+              <div key={s.key} className="sect-wrap">
+                {/* a page marker wherever the form turns over, so the list can be
+                    followed against the paper copy without counting sections */}
+                {(i === 0 || shown[i - 1].page !== s.page) && (
+                  <div className="page-band">
+                    <span className="page-band-n">Page {s.page}</span>
+                    <span className="page-band-rule" />
+                  </div>
+                )}
+                <Section jobId={jobId} byQuestion={byQuestion} {...s} />
+              </div>
+            ))}
       </div>
 
       <div className="result-actions">
         <button className="btn btn-ghost" onClick={() => window.open(`/api/jobs/${jobId}/download.json`, '_blank')}>Download JSON</button>
         <button className="btn btn-ghost" onClick={() => window.open(`/api/jobs/${jobId}/download.csv`, '_blank')}>Download CSV</button>
-        <button className="btn btn-ghost" onClick={() => download(`${base}-answers.json`, JSON.stringify(data.answers, null, 2), 'application/json')}>Download summary</button>
-        <button className="btn btn-primary" onClick={onReset}>Extract another form</button>
+        <button className="btn btn-primary" onClick={onReset}>Read another form</button>
       </div>
     </div>
   )
@@ -352,10 +279,10 @@ function Pipeline({ job }) {
   const idx = job.stage_index ?? 0
   return (
     <div className="pipeline-wrap">
-      <div className="pl-head"><span className="live" />Extracting {job.filename}</div>
+      <div className="pl-head"><span className="live" />Reading {job.filename}</div>
 
       <div className="pl-pages">
-        {(job.pages || []).map((p, i) => (
+        {(job.pages || []).map((p) => (
           <img
             key={p}
             className={`pl-page ${idx > 0 ? 'ready' : ''}`}
@@ -531,7 +458,7 @@ export default function App() {
       }
       setJob(await res.json())
     } catch (err) {
-      setError(err.message || 'Extraction failed')
+      setError(err.message || 'Could not read the form')
       setStatus('error')
     }
   }, [file, pages])
@@ -546,16 +473,10 @@ export default function App() {
   }, [])
 
   const maxPages = Math.min(pageCount || MAX_PAGES, MAX_PAGES)
-
-  // Selecting pages, not a page count. Kept sorted so "pages 2, 5" always reads in order.
   const togglePage = (n) => setPages((prev) => prev.includes(n)
     ? prev.filter((p) => p !== n)
     : [...prev, n].sort((a, b) => a - b))
-  const modelDown = health && !health.model_ready
-  // a missing OCR reader does not stop a run, it quietly costs accuracy on the digits -
-  // which is exactly the kind of thing that should not be silent
-  const digitReader = health?.readers?.find((r) => r.role === 'digits')
-  const degraded = Boolean(health?.model_ready && health?.degraded)
+  const schemaDown = health && !health.schema_ready
 
   return (
     <div className="app">
@@ -566,89 +487,66 @@ export default function App() {
             <span className="logo-ring" />
           </div>
           <div className="nav-lockup">
-            <span className="nav-title">Form Intelligence</span>
+            <span className="nav-title">Checkbox Reader</span>
             <span className="nav-desc">Account Opening &middot; Customer Information</span>
           </div>
           <div className="nav-right">
             <span className="nav-chip"><span className="live" />On-premise</span>
-            <span className="nav-chip"><span className="lock-dot" />Secure</span>
+            <span className="nav-chip"><span className="lock-dot" />No model</span>
           </div>
         </div>
         <span className="nav-accent" />
       </nav>
 
       <div className="container">
-        <section className={`hero-grid ${file ? 'compact' : ''}`}>
-          <header className="hero-copy">
-            <div className="eyebrow">Intelligent Document Processing</div>
-            <h1 className="hero-title">
-              <Typewriter
-                segments={[
-                  { text: 'Account opening forms,' },
-                  { br: true },
-                  { text: 'read on-device', className: 'accent' },
-                ]}
-              />
-            </h1>
-            <p>
-              Upload a scanned Customer Information Form and extract every field &mdash; names,
-              dates, CNIC, IBAN, addresses and every ticked box. Processed entirely on this machine.
-            </p>
-            <div className="steps">
-              <div className="step"><span className="step-n">1</span>Upload form</div>
-              <span className="step-sep">&middot;</span>
-              <div className="step"><span className="step-n">2</span>Choose pages</div>
-              <span className="step-sep">&middot;</span>
-              <div className="step"><span className="step-n">3</span>Review &amp; export</div>
-            </div>
-            {!file && (
-              <div className="hero-actions">
-                <button className="btn btn-primary" onClick={() => inputRef.current?.click()}>
-                  Upload a form
-                </button>
-                <span className="hero-note"><span className="live" />No data leaves this machine</span>
-              </div>
-            )}
-            {health?.schema_ready && (
-              <div className="hero-facts">
-                <span><b>{health.schema_fields}</b> fields mapped</span>
-                {(health.readers || [{ model: health.model, ready: health.model_ready, role: 'words' }])
-                  .map((r) => (
-                    <span key={r.model} title={r.reads}>
-                      <b>{r.model}</b>
-                      {r.ready ? '' : r.required ? ' (offline)' : ' (missing)'}
-                    </span>
-                  ))}
-              </div>
-            )}
-          </header>
+        <section className="hero">
+          <div className="eyebrow">Intelligent Document Processing</div>
+          <h1 className="hero-title">
+            <Typewriter
+              segments={[
+                { text: 'Every ticked box,' },
+                { br: true },
+                { text: 'read by measurement', className: 'accent' },
+              ]}
+            />
+          </h1>
+          <p>
+            Upload a scanned Customer Information Form. Each page is aligned onto the blank
+            template, and every tick box is read by measuring the pen ink inside it &mdash;
+            no OCR, no vision model, nothing leaves this machine. Tick boxes only: no other
+            field is extracted.
+          </p>
+          <div className="steps">
+            <div className="step"><span className="step-n">1</span>Upload form</div>
+            <span className="step-sep">&middot;</span>
+            <div className="step"><span className="step-n">2</span>Choose pages</div>
+            <span className="step-sep">&middot;</span>
+            <div className="step"><span className="step-n">3</span>Review &amp; export</div>
+          </div>
           {!file && (
-            <div className="hero-visual">
-              <FormShowcase />
+            <div className="hero-actions">
+              <button className="btn btn-primary" onClick={() => inputRef.current?.click()}>
+                Upload a form
+              </button>
+              <span className="hero-note"><span className="live" />No data leaves this machine</span>
+            </div>
+          )}
+          {health?.schema_ready && (
+            <div className="hero-facts">
+              <span><b>{health.checkbox_count}</b> tick boxes mapped</span>
+              <span><b>{health.question_count}</b> questions</span>
+              <span><b>{health.template_pages}</b> template pages</span>
             </div>
           )}
         </section>
 
         <main className="section" ref={workRef}>
-          {modelDown && status === 'idle' && (
+          {schemaDown && status === 'idle' && (
             <div className="banner error alert-wide">
               <span className="dot" style={{ background: 'var(--red)' }} />
-              The local vision model is not reachable
+              The tick box schema has not been built
               <span className="note">
-                &nbsp;&middot;&nbsp;start Ollama and pull <code>{health.model}</code>
-              </span>
-            </div>
-          )}
-
-          {degraded && status === 'idle' && (
-            <div className="banner review alert-wide">
-              <span className="dot" />
-              Digit reader missing &mdash; numbers will be less reliable
-              <span className="note">
-                &nbsp;&middot;&nbsp;pull <code>{digitReader?.model}</code> so dates, CNICs,
-                phone numbers and amounts are read by the OCR model.
-                Without it {health.model} reads them, and its digit mistakes are
-                well-formed &mdash; they pass every format check.
+                &nbsp;&middot;&nbsp;run <code>python src/build_schema.py</code> once, then reload
               </span>
             </div>
           )}
@@ -694,10 +592,11 @@ export default function App() {
               </div>
 
               <div className="card">
-                <div className="card-title">Pages to scan</div>
+                <div className="card-title">Pages to read</div>
                 <p className="card-sub">
                   Pick any pages you like &mdash; they need not start at page 1, and page 2
-                  on its own is a valid choice. Fewer pages means a faster run.
+                  on its own is a valid choice. Only pages 1, 2, 3, 5 and 9 of this form
+                  carry tick boxes.
                 </p>
                 <div className="page-picker">
                   {Array.from({ length: maxPages }, (_, i) => i + 1).map((n) => (
@@ -705,7 +604,7 @@ export default function App() {
                       key={n}
                       className={`page-chip ${pages.includes(n) ? 'on' : ''}`}
                       onClick={() => togglePage(n)}
-                      title={pages.includes(n) ? `Skip page ${n}` : `Also scan page ${n}`}
+                      title={pages.includes(n) ? `Skip page ${n}` : `Also read page ${n}`}
                     >
                       {n}
                     </button>
@@ -724,16 +623,16 @@ export default function App() {
                 <div className="page-summary">
                   {pages.length === 0
                     ? 'Select at least one page'
-                    : `Scanning ${pages.length === 1 ? 'page' : 'pages'} ${listPages(pages)} of ${pageCount || '?'}`}
+                    : `Reading ${pages.length === 1 ? 'page' : 'pages'} ${listPages(pages)} of ${pageCount || '?'}`}
                 </div>
               </div>
 
               <div className="preview-actions">
                 <button className="btn btn-ghost" onClick={reset}>Choose another</button>
                 <button className="btn btn-primary" onClick={extract}
-                        disabled={pages.length === 0}>Extract fields</button>
+                        disabled={pages.length === 0}>Read tick boxes</button>
               </div>
-              <p className="hint">Runs locally &middot; a few minutes per page on CPU, far quicker on a GPU</p>
+              <p className="hint">Runs locally &middot; a few seconds per page</p>
             </div>
           )}
 
@@ -761,8 +660,8 @@ export default function App() {
 
       <footer className="footer">
         <div className="footer-inner">
-          <div><span className="brand">HBL</span>&nbsp;&nbsp;Account Opening Form Extraction</div>
-          <div className="fnote">Processed locally via Ollama &middot; no data leaves this machine</div>
+          <div><span className="brand">HBL</span>&nbsp;&nbsp;Account Opening Form &middot; Checkbox Extraction</div>
+          <div className="fnote">Read by measuring ink &middot; no data leaves this machine</div>
         </div>
       </footer>
     </div>

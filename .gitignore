@@ -1,8 +1,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Source documents ARE tracked on purpose:
-#   Forms/Account_Opening_Form_blank template.pdf  - the field schema is derived
+#   Forms/Account_Opening_Form_blank template.pdf  - the checkbox schema is derived
 #     from this file, so the pipeline cannot be rebuilt without it
-#   Forms/Cif-form.pdf                             - dummy-data sample form
+#   Forms/Cif-form.pdf, Forms/cif-2.pdf            - dummy-data sample forms
 # Never add a blanket *.pdf rule here; it would silently exclude both.
 # ─────────────────────────────────────────────────────────────────────────────
 !Forms/
@@ -10,8 +10,8 @@
 
 # ── Generated pipeline artefacts ─────────────────────────────────────────────
 # Everything under build/ is derived and rebuilt by the pipeline:
-#   template_schema.json  <- python src/build_schema.py
-#   registered/ crops/ reads/ output/ qa/  <- per-document, regenerated per run
+#   checkbox_schema.json  <- python src/build_schema.py
+#   registered/ output/   <- per-document, regenerated per run
 #
 # build/uploads/ holds forms uploaded through the web UI. On a real form that is
 # customer PII, so this must never reach a repository.
