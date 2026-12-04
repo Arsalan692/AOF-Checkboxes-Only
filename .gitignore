@@ -1,12 +1,14 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# Source documents ARE tracked on purpose:
-#   Forms/Account_Opening_Form_blank template.pdf  - the checkbox schema is derived
-#     from this file, so the pipeline cannot be rebuilt without it
-#   Forms/Cif-form.pdf, Forms/cif-2.pdf            - dummy-data sample forms
-# Never add a blanket *.pdf rule here; it would silently exclude both.
+# Forms/ - only the blank template is tracked.
+#   Account_Opening_Form_blank template.pdf  the schema is derived from this
+#     file, so the pipeline cannot be rebuilt from a clone without it
+# Filled sample forms stay on the local machine. Anything else dropped into
+# Forms/ is ignored, so committing a filled form takes a deliberate
+# `git add -f` instead of an absent-minded `git add -A`.
+# Never add a blanket *.pdf rule here; it would exclude the blank template.
 # ─────────────────────────────────────────────────────────────────────────────
-!Forms/
-!Forms/**
+Forms/*
+!Forms/Account_Opening_Form_blank template.pdf
 
 # ── Generated pipeline artefacts ─────────────────────────────────────────────
 # Everything under build/ is derived and rebuilt by the pipeline:
